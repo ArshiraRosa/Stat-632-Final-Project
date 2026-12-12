@@ -8,8 +8,8 @@ Process:
 4. In total there were 8 sets, Pooled + PCR + Interaction, Pooled + Interaction, Pooled + PCR, Pooled, Public + PCR, Public, Private + PCR, Private
 
 Left to do in my section: 
-Code cleanup
-Actual data analysis, but I'll wait for variable selection to be finalized. 
+1. Code cleanup
+2. Actual data analysis, but I'll wait for variable selection to be finalized. 
 
 Other Notes: 
 1. US service schools were excluded, containing 5 different observations. This is because they constitute a different region, and because with such few observation they cannot be reasonably used as a predictor, especially as we are utilizing cross-validation. 
