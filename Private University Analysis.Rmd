@@ -1,0 +1,604 @@
+---
+title: "Private Multivariate Multiple Regression"
+output: html_document
+date: "2026-12-11"
+---
+
+```{r setup, include=FALSE}
+setwd("C:/Users/olive/OneDrive/Documents/UMass Amherst Stats Fall 2026/Stat 632/Final Project")
+library(caret)
+library(factoextra)
+library(ggplot2)
+library(dplyr)
+library(MASS)
+dfUncleaned <- read.csv(
+  "Most-Recent-Cohorts-Institution_05192025.csv",
+  na.strings = c("NA", "NULL", "PrivacySuppressed", "")
+)
+variables <- c(
+
+  # Economic outcomes
+  "MD_EARN_WNE_P10", "MD_EARN_WNE_P8", "MD_EARN_WNE_P6",
+  "COUNT_NWNE_P10", "COUNT_WNE_P10",
+  "COUNT_NWNE_P8", "COUNT_WNE_P8",
+  "COUNT_NWNE_P6", "COUNT_WNE_P6",
+  "COUNT_NWNE_3YR", "COUNT_WNE_3YR",
+  "PCT25_EARN_WNE_P10", "PCT75_EARN_WNE_P10",
+  "GT_THRESHOLD_P10", "GT_THRESHOLD_P8", "GT_THRESHOLD_P6",
+  "LPSTAFFORD_AMT", "LPSTAFFORD_CNT",
+  "LPPPLUS_AMT", "LPPPLUS_CNT",
+  "BBRR3_FED_UG_DFLT", "BBRR3_FED_UG_NOPROG",
+  "BBRR3_FED_UG_MAKEPROG", "BBRR3_FED_UG_PAIDINFULL",
+
+  # Financial predictors
+  "COSTT4_A", "NPT4_PUB", "NPT4_PRIV",
+  "TUITIONFEE_IN", "TUITIONFEE_OUT",
+  "PCTFLOAN", "DEBT_MDN", "GRAD_DEBT_MDN",
+  "WDRAW_DEBT_MDN", "GRAD_DEBT_MDN10YR",
+  "INEXPFTE", "TUITFTE", "AVGFACSAL",
+  "FTFTPCTFLOAN_POOLED_SUPP",
+
+  # Net price by income bracket
+  "NPT41_PUB", "NPT41_PRIV",
+  "NPT42_PUB", "NPT42_PRIV",
+  "NPT43_PUB", "NPT43_PRIV",
+  "NPT44_PUB", "NPT44_PRIV",
+  "NPT45_PUB", "NPT45_PRIV",
+
+  # Student and institutional controls
+  "SAT_AVG", "ADM_RATE", "ACTCMMID",
+  "PCTPELL", "UGDS", "UGDS_WOMEN",
+  "UGDS_WHITE", "UGDS_BLACK", "UGDS_HISP",
+  "UGDS_ASIAN", "UGDS_AIAN", "UGDS_NHPI",
+  "UGDS_2MOR", "UGDS_NRA", "UGDS_UNKN",
+  "UG25ABV", "PPTUG_EF",
+  "C150_4", "RET_FT4",
+  "FAMINC", "FIRST_GEN", "AGE_ENTRY",
+
+  # Identification and grouping
+  "CONTROL", "ICLEVEL", "PREDDEG",
+  "UNITID", "INSTNM", "STABBR",
+  "LOCALE", "REGION", "MAIN", "DISTANCEONLY",
+
+  # Academic degree composition
+  "PCIP01", "PCIP03", "PCIP04", "PCIP05",
+  "PCIP09", "PCIP10", "PCIP11", "PCIP12",
+  "PCIP13", "PCIP14", "PCIP15", "PCIP16",
+  "PCIP19", "PCIP22", "PCIP23", "PCIP24",
+  "PCIP25", "PCIP26", "PCIP27", "PCIP29",
+  "PCIP30", "PCIP31", "PCIP38", "PCIP39",
+  "PCIP40", "PCIP41", "PCIP42", "PCIP43",
+  "PCIP44", "PCIP45", "PCIP46", "PCIP47",
+  "PCIP48", "PCIP49", "PCIP50", "PCIP51",
+  "PCIP52", "PCIP54"
+)
+
+# Create new data frame
+df <- dfUncleaned[, intersect(variables, names(dfUncleaned))]
+df <- df %>% filter(REGION !="0")
+# Check which requested variables are unavailable
+setdiff(variables, names(df))
+
+# Convert numerical variables to numeric
+numeric_vars <- setdiff(names(df), c("INSTNM", "STABBR"))
+
+df[numeric_vars] <- lapply(df[numeric_vars],
+                           function(x) as.numeric(as.character(x)))
+
+# Filter institutions
+df <- subset(df, CONTROL %in% c(1, 2) & ICLEVEL == 1)
+
+# Nonemployment rate (10 years after entry)
+df$NONEMP_RATE <- df$COUNT_NWNE_P10 /
+  (df$COUNT_NWNE_P10 + df$COUNT_WNE_P10)
+
+# Nonemployment rate (3 years after completion)
+df$NONEMP_RATE_3YR <- df$COUNT_NWNE_3YR /
+  (df$COUNT_NWNE_3YR + df$COUNT_WNE_3YR)
+
+# Combined net price
+df$NETPRICE <- ifelse(df$CONTROL == 1,
+                     df$NPT4_PUB, df$NPT4_PRIV)
+
+# STEM degree proportion
+df$STEM <- df$PCIP11 + df$PCIP14 +
+           df$PCIP26 + df$PCIP27 + df$PCIP40
+
+# Institution type
+df$InstitutionType <- factor(df$CONTROL,
+                            levels = c(1, 2),
+                            labels = c("Public", "Private"))
+
+# Outstanding federal debt per borrower
+df$DEBT_PER_BORROWER <- df$LPSTAFFORD_AMT / df$LPSTAFFORD_CNT
+
+# Exclude zero enrollment before taking logarithm
+df <- subset(df, UGDS > 0)
+
+# Replace undefined ratios with missing values
+df$NONEMP_RATE[!is.finite(df$NONEMP_RATE)] <- NA
+df$NONEMP_RATE_3YR[!is.finite(df$NONEMP_RATE_3YR)] <- NA
+df$DEBT_PER_BORROWER[!is.finite(df$DEBT_PER_BORROWER)] <- NA
+
+# Examine new data frame
+dim(df)
+
+# Number of institutions by type
+table(df$InstitutionType)
+
+# Percentage of missing observations by variable
+sort(round(colMeans(is.na(df)) * 100, 2),
+     decreasing = TRUE)
+```
+
+
+
+```{r Private Multivariate Multiple Regression}
+mean(df$MD_EARN_WNE_P10[df$InstitutionType == "Private"], na.rm = TRUE)
+mean(df$NONEMP_RATE[df$InstitutionType == "Private"], na.rm = TRUE)
+mean(df$GRAD_DEBT_MDN[df$InstitutionType == "Private"], na.rm = TRUE)
+PrivateMMR <- lm(
+  cbind(MD_EARN_WNE_P10, NONEMP_RATE, GRAD_DEBT_MDN) ~
+    COSTT4_A + NETPRICE + PCTFLOAN +
+    INEXPFTE + TUITFTE + AVGFACSAL +
+    ADM_RATE + PCTPELL + log(UGDS) +
+    FIRST_GEN + factor(REGION) + STEM + PCIP52,
+  data = df, subset = (InstitutionType == "Private")
+  )
+  
+summary(PrivateMMR)
+```
+
+```{r Private MMR CV}
+set.seed(632)
+
+# Use the same observations as the original regression
+d_private <- df[rownames(model.frame(PrivateMMR)), ]
+
+outcomes <- c("MD_EARN_WNE_P10", "NONEMP_RATE", "GRAD_DEBT_MDN")
+
+# Regression formula
+private_formula <- formula(PrivateMMR)
+
+# Create five folds
+k <- 5
+folds <- sample(rep(1:k, length.out = nrow(d_private)))
+
+# Store out-of-sample predictions
+oof_private <- matrix(NA, nrow = nrow(d_private), ncol = 3,
+                      dimnames = list(NULL, outcomes))
+
+# Cross-validation
+for (i in 1:k) {
+  train <- d_private[folds != i, ]
+  test <- d_private[folds == i, ]
+
+  cv_fit <- lm(private_formula, data = train)
+
+  oof_private[folds == i, ] <- predict(cv_fit, newdata = test)
+}
+
+# Actual outcomes
+actuals <- as.matrix(d_private[, outcomes])
+
+# Cross-validation results
+private_cv_metrics <- data.frame(
+  Outcome = outcomes,
+  CV_RMSE = sqrt(colMeans((actuals - oof_private)^2)),
+  CV_R2 = 1 - colSums((actuals - oof_private)^2) /
+    colSums(scale(actuals, center = TRUE, scale = FALSE)^2)
+)
+
+private_cv_metrics
+private_comparison <- data.frame(
+  Outcome = outcomes,
+  Original_RMSE = sqrt(colMeans(residuals(PrivateMMR)^2)),
+  CV_RMSE = private_cv_metrics$CV_RMSE,
+  Original_R2 = sapply(summary(PrivateMMR),
+                       function(x) x$r.squared),
+  CV_R2 = private_cv_metrics$CV_R2
+)
+
+private_comparison$R2_Decrease <-
+  private_comparison$Original_R2 - private_comparison$CV_R2
+
+private_comparison
+table(d_private$REGION)
+```
+
+```{r Private Bootstrapping}
+set.seed(632)
+
+B <- 5000
+
+# Original private institution regression matrices
+X <- model.matrix(PrivateMMR)
+Y <- model.response(model.frame(PrivateMMR))
+
+n <- nrow(X)
+
+# Bootstrap regression coefficients
+boot_private <- replicate(B, {
+  idx <- sample(1:n, n, replace = TRUE)
+  lm.fit(X[idx, ], Y[idx, ])$coefficients
+})
+
+dimnames(boot_private) <- list(colnames(X), colnames(Y), NULL)
+
+# Bootstrap mean and standard errors
+private_boot_mean <- apply(boot_private, c(1, 2), mean,
+                           na.rm = TRUE)
+
+private_boot_se <- apply(boot_private, c(1, 2), sd,
+                         na.rm = TRUE)
+
+# 95% bootstrap confidence intervals
+private_boot_lower <- apply(boot_private, c(1, 2),
+                            quantile, probs = 0.025,
+                            na.rm = TRUE)
+
+private_boot_upper <- apply(boot_private, c(1, 2),
+                            quantile, probs = 0.975,
+                            na.rm = TRUE)
+
+# Original OLS standard errors
+private_ols_se <- sapply(summary(PrivateMMR),
+                        function(x) coef(x)[, 2])
+
+colnames(private_ols_se) <- colnames(Y)
+
+# Compare original and bootstrap results
+for (y in colnames(Y)) {
+  print(y)
+
+  comparison <- cbind(
+    OLS = coef(PrivateMMR)[, y],
+    Bootstrap_Mean = private_boot_mean[, y],
+    OLS_SE = private_ols_se[rownames(coef(PrivateMMR)), y],
+    Bootstrap_SE = private_boot_se[, y],
+    SE_Ratio = private_boot_se[, y] / private_ols_se[, y],
+    Lower_95 = private_boot_lower[, y],
+    Upper_95 = private_boot_upper[, y]
+  )
+
+  print(round(comparison, 4))
+}
+
+# Check for unestimable bootstrap coefficients
+apply(is.na(boot_private), c(1, 2), sum)
+```
+```{r Private RR}
+library(MASS)
+
+# Use the same observations as the original regression
+d_private <- df[rownames(model.frame(PrivateMMR)), ]
+
+outcomes <- c("MD_EARN_WNE_P10", "NONEMP_RATE", "GRAD_DEBT_MDN")
+
+# Huber robust regression
+PrivateRobust <- lapply(outcomes, function(y) {
+  rlm(
+    update(formula(PrivateMMR), paste(y, "~ .")),
+    data = d_private,
+    psi = psi.huber,
+    k = 1.345,
+    maxit = 100
+  )
+})
+
+names(PrivateRobust) <- outcomes
+
+# Regression summaries
+lapply(PrivateRobust, summary)
+
+# Compare OLS and Huber coefficients
+for (y in outcomes) {
+  print(y)
+
+  comparison <- cbind(
+    OLS = coef(PrivateMMR)[, y],
+    Huber = coef(PrivateRobust[[y]]),
+    Difference = coef(PrivateRobust[[y]]) -
+      coef(PrivateMMR)[, y]
+  )
+
+  print(round(comparison, 4))
+}
+
+# Number of downweighted observations
+sapply(PrivateRobust, function(x) sum(x$w < 1))
+
+# Average observation weight
+
+sapply(PrivateRobust, function(x) mean(x$w))
+
+# Distribution of Huber weights
+par(mfrow = c(1, 3))
+
+for (y in outcomes) {
+  hist(PrivateRobust[[y]]$w,
+       main = y,
+       xlab = "Huber Weight",
+       col = "steelblue",
+       breaks = 20)
+}
+
+par(mfrow = c(1, 1))
+```
+
+```{r Private PCA}
+# Use the same observations as PrivateMMR
+d_private <- df[rownames(model.frame(PrivateMMR)), ]
+
+financial <- c(
+  "COSTT4_A", "NETPRICE", "PCTFLOAN",
+  "INEXPFTE", "TUITFTE", "AVGFACSAL"
+)
+
+# Principal component analysis
+pca_private <- prcomp(
+  d_private[financial],
+  center = TRUE,
+  scale. = TRUE
+)
+
+summary(pca_private)
+
+# Principal component loadings
+round(pca_private$rotation, 3)
+
+# Scree plot
+fviz_eig(pca_private, addlabels = TRUE)
+
+# Cumulative proportion of variance explained
+cumsum(pca_private$sdev^2 / sum(pca_private$sdev^2))
+
+# Visualize variable contributions
+fviz_pca_var(pca_private, col.var = "contrib")
+```
+```{r Private PCR}
+# Add principal components to data frame
+d_private[paste0("PC", 1:6)] <- as.data.frame(pca_private$x)
+
+# Principal component regression
+PrivatePCR <- lm(
+  cbind(MD_EARN_WNE_P10, NONEMP_RATE, GRAD_DEBT_MDN) ~
+    PC1 + PC2 + PC3 +
+    ADM_RATE + PCTPELL + log(UGDS) +
+    FIRST_GEN + factor(REGION) + STEM + PCIP52,
+  data = d_private
+)
+
+summary(PrivatePCR)
+```
+```{r Hypothesis Testing}
+PrivatePCR_full <- lm(
+  cbind(MD_EARN_WNE_P10, NONEMP_RATE, GRAD_DEBT_MDN) ~
+    PC1 + PC2 + PC3 + PC4 + PC5 + PC6 +
+    ADM_RATE + PCTPELL + log(UGDS) +
+    FIRST_GEN + factor(REGION) + STEM + PCIP52,
+  data = d_private
+)
+
+anova(PrivatePCR, PrivatePCR_full, test = "Pillai")
+```
+
+```{r Private PCR model comparison}
+data.frame(
+  Outcome = colnames(model.response(model.frame(PrivateMMR))),
+
+  Original_R2 = sapply(summary(PrivateMMR),
+                       function(x) x$r.squared),
+
+  PCR_R2 = sapply(summary(PrivatePCR),
+                  function(x) x$r.squared),
+
+  Original_Adj_R2 = sapply(summary(PrivateMMR),
+                           function(x) x$adj.r.squared),
+
+  PCR_Adj_R2 = sapply(summary(PrivatePCR),
+                      function(x) x$adj.r.squared),
+
+  Original_RMSE = sqrt(colMeans(residuals(PrivateMMR)^2)),
+
+  PCR_RMSE = sqrt(colMeans(residuals(PrivatePCR)^2))
+)
+library(car)
+
+Anova(PrivatePCR, type = 2, test.statistic = "Pillai")
+```
+
+```{r PCR Private}
+# Store out-of-sample PCR predictions
+oof_private_pcr <- matrix(
+  NA, nrow = nrow(d_private), ncol = 3,
+  dimnames = list(NULL, outcomes)
+)
+
+financial <- c(
+  "COSTT4_A", "NETPRICE", "PCTFLOAN",
+  "INEXPFTE", "TUITFTE", "AVGFACSAL"
+)
+
+# Cross-validation
+for (i in 1:k) {
+
+  train <- d_private[folds != i, ]
+  test <- d_private[folds == i, ]
+
+  # PCA using training data only
+  pca_cv <- prcomp(train[financial],
+                   center = TRUE, scale. = TRUE)
+
+  # Training principal components
+  train[c("PC1", "PC2", "PC3")] <-
+    as.data.frame(pca_cv$x[, 1:3])
+
+  # Transform testing data using training PCA
+  test[c("PC1", "PC2", "PC3")] <-
+    as.data.frame(predict(pca_cv, test[financial])[, 1:3])
+
+  # Fit PCR
+  cv_pcr <- lm(formula(PrivatePCR), data = train)
+
+  # Out-of-sample predictions
+  oof_private_pcr[folds == i, ] <-
+    predict(cv_pcr, newdata = test)
+}
+
+# Actual outcomes
+actuals <- as.matrix(d_private[, outcomes])
+
+# PCR cross-validation metrics
+private_pcr_cv_metrics <- data.frame(
+  Outcome = outcomes,
+  CV_RMSE = sqrt(colMeans((actuals - oof_private_pcr)^2)),
+  CV_R2 = 1 - colSums((actuals - oof_private_pcr)^2) /
+    colSums(scale(actuals, center = TRUE, scale = FALSE)^2)
+)
+
+private_pcr_cv_metrics
+
+# Compare original regression and PCR
+private_pcr_comparison <- data.frame(
+  Outcome = outcomes,
+  MMR_CV_RMSE = private_cv_metrics$CV_RMSE,
+  PCR_CV_RMSE = private_pcr_cv_metrics$CV_RMSE,
+  MMR_CV_R2 = private_cv_metrics$CV_R2,
+  PCR_CV_R2 = private_pcr_cv_metrics$CV_R2
+)
+
+# Percentage improvement in RMSE
+private_pcr_comparison$RMSE_Improvement <- 
+  100 * (1 - private_pcr_comparison$PCR_CV_RMSE /
+    private_pcr_comparison$MMR_CV_RMSE)
+
+# Improvement in R-squared
+private_pcr_comparison$R2_Improvement <-
+  private_pcr_comparison$PCR_CV_R2 -
+  private_pcr_comparison$MMR_CV_R2
+
+private_pcr_comparison
+```
+```{r Private PCR Bootstrapping}
+set.seed(632)
+
+B <- 5000
+
+# Private PCR regression matrices
+X <- model.matrix(PrivatePCR)
+Y <- model.response(model.frame(PrivatePCR))
+
+n <- nrow(X)
+
+# Bootstrap regression coefficients
+boot_private_pcr <- replicate(B, {
+  idx <- sample(1:n, n, replace = TRUE)
+  lm.fit(X[idx, ], Y[idx, ])$coefficients
+})
+
+dimnames(boot_private_pcr) <- list(colnames(X), colnames(Y), NULL)
+
+# Bootstrap mean and standard errors
+pcr_boot_mean <- apply(boot_private_pcr, c(1, 2),
+                       mean, na.rm = TRUE)
+
+pcr_boot_se <- apply(boot_private_pcr, c(1, 2),
+                     sd, na.rm = TRUE)
+
+# 95% bootstrap confidence intervals
+pcr_boot_lower <- apply(boot_private_pcr, c(1, 2),
+                        quantile, probs = 0.025, na.rm = TRUE)
+
+pcr_boot_upper <- apply(boot_private_pcr, c(1, 2),
+                        quantile, probs = 0.975, na.rm = TRUE)
+
+# Original PCR standard errors
+pcr_ols_se <- sapply(summary(PrivatePCR), function(x) {
+  se <- coef(x)[, 2]
+  se[match(colnames(X), names(se))]
+})
+
+rownames(pcr_ols_se) <- colnames(X)
+colnames(pcr_ols_se) <- colnames(Y)
+
+# Compare original PCR and bootstrap results
+for (y in colnames(Y)) {
+  print(y)
+
+  comparison <- cbind(
+    PCR = coef(PrivatePCR)[, y],
+    Bootstrap_Mean = pcr_boot_mean[, y],
+    Original_SE = pcr_ols_se[, y],
+    Bootstrap_SE = pcr_boot_se[, y],
+    SE_Ratio = pcr_boot_se[, y] / pcr_ols_se[, y],
+    Lower_95 = pcr_boot_lower[, y],
+    Upper_95 = pcr_boot_upper[, y]
+  )
+
+  print(round(comparison, 4))
+}
+
+# Check for unestimable bootstrap coefficients
+apply(is.na(boot_private_pcr), c(1, 2), sum)
+```
+```{r Private PCR Robust Regression}
+library(MASS)
+
+outcomes <- c("MD_EARN_WNE_P10", "NONEMP_RATE", "GRAD_DEBT_MDN")
+
+# Robust principal component regression
+PrivatePCRRobust <- lapply(outcomes, function(y) {
+  rlm(
+    update(formula(PrivatePCR), paste(y, "~ .")),
+    data = d_private,
+    psi = psi.huber,
+    k = 1.345,
+    maxit = 100
+  )
+})
+
+names(PrivatePCRRobust) <- outcomes
+
+# Regression summaries
+lapply(PrivatePCRRobust, summary)
+
+# Compare original PCR and robust PCR coefficients
+for (y in outcomes) {
+  print(y)
+
+  comparison <- cbind(
+    PCR = coef(PrivatePCR)[, y],
+    Robust_PCR = coef(PrivatePCRRobust[[y]]),
+    Difference = coef(PrivatePCRRobust[[y]]) -
+      coef(PrivatePCR)[, y]
+  )
+
+  print(round(comparison, 4))
+}
+
+# Number of downweighted observations
+sapply(PrivatePCRRobust, function(x) sum(x$w < 1))
+
+# Percentage of downweighted observations
+sapply(PrivatePCRRobust, function(x) mean(x$w < 1) * 100)
+
+# Average observation weight
+sapply(PrivatePCRRobust, function(x) mean(x$w))
+
+# Check convergence
+sapply(PrivatePCRRobust, function(x) x$converged)
+
+# Distribution of Huber weights
+par(mfrow = c(1, 3))
+
+for (y in outcomes) {
+  hist(PrivatePCRRobust[[y]]$w,
+       main = y,
+       xlab = "Huber Weight",
+       col = "steelblue",
+       breaks = 20)
+}
+
+par(mfrow = c(1, 1))
+```

@@ -1,0 +1,419 @@
+---
+title: "Statistics 632 Final Project"
+output: html_document
+date: "2026-12-10"
+---
+
+```{r setup}
+setwd("C:/Users/olive/OneDrive/Documents/UMass Amherst Stats Fall 2026/Stat 632/Final Project")
+library(caret)
+library(factoextra)
+library(ggplot2)
+library(dplyr)
+library(MASS)
+dfUncleaned <- read.csv(
+  "Most-Recent-Cohorts-Institution_05192025.csv",
+  na.strings = c("NA", "NULL", "PrivacySuppressed", "")
+)
+variables <- c(
+
+  # Economic outcomes
+  "MD_EARN_WNE_P10", "MD_EARN_WNE_P8", "MD_EARN_WNE_P6",
+  "COUNT_NWNE_P10", "COUNT_WNE_P10",
+  "COUNT_NWNE_P8", "COUNT_WNE_P8",
+  "COUNT_NWNE_P6", "COUNT_WNE_P6",
+  "COUNT_NWNE_3YR", "COUNT_WNE_3YR",
+  "PCT25_EARN_WNE_P10", "PCT75_EARN_WNE_P10",
+  "GT_THRESHOLD_P10", "GT_THRESHOLD_P8", "GT_THRESHOLD_P6",
+  "LPSTAFFORD_AMT", "LPSTAFFORD_CNT",
+  "LPPPLUS_AMT", "LPPPLUS_CNT",
+  "BBRR3_FED_UG_DFLT", "BBRR3_FED_UG_NOPROG",
+  "BBRR3_FED_UG_MAKEPROG", "BBRR3_FED_UG_PAIDINFULL",
+
+  # Financial predictors
+  "COSTT4_A", "NPT4_PUB", "NPT4_PRIV",
+  "TUITIONFEE_IN", "TUITIONFEE_OUT",
+  "PCTFLOAN", "DEBT_MDN", "GRAD_DEBT_MDN",
+  "WDRAW_DEBT_MDN", "GRAD_DEBT_MDN10YR",
+  "INEXPFTE", "TUITFTE", "AVGFACSAL",
+  "FTFTPCTFLOAN_POOLED_SUPP",
+
+  # Net price by income bracket
+  "NPT41_PUB", "NPT41_PRIV",
+  "NPT42_PUB", "NPT42_PRIV",
+  "NPT43_PUB", "NPT43_PRIV",
+  "NPT44_PUB", "NPT44_PRIV",
+  "NPT45_PUB", "NPT45_PRIV",
+
+  # Student and institutional controls
+  "SAT_AVG", "ADM_RATE", "ACTCMMID",
+  "PCTPELL", "UGDS", "UGDS_WOMEN",
+  "UGDS_WHITE", "UGDS_BLACK", "UGDS_HISP",
+  "UGDS_ASIAN", "UGDS_AIAN", "UGDS_NHPI",
+  "UGDS_2MOR", "UGDS_NRA", "UGDS_UNKN",
+  "UG25ABV", "PPTUG_EF",
+  "C150_4", "RET_FT4",
+  "FAMINC", "FIRST_GEN", "AGE_ENTRY",
+
+  # Identification and grouping
+  "CONTROL", "ICLEVEL", "PREDDEG",
+  "UNITID", "INSTNM", "STABBR",
+  "LOCALE", "REGION", "MAIN", "DISTANCEONLY",
+
+  # Academic degree composition
+  "PCIP01", "PCIP03", "PCIP04", "PCIP05",
+  "PCIP09", "PCIP10", "PCIP11", "PCIP12",
+  "PCIP13", "PCIP14", "PCIP15", "PCIP16",
+  "PCIP19", "PCIP22", "PCIP23", "PCIP24",
+  "PCIP25", "PCIP26", "PCIP27", "PCIP29",
+  "PCIP30", "PCIP31", "PCIP38", "PCIP39",
+  "PCIP40", "PCIP41", "PCIP42", "PCIP43",
+  "PCIP44", "PCIP45", "PCIP46", "PCIP47",
+  "PCIP48", "PCIP49", "PCIP50", "PCIP51",
+  "PCIP52", "PCIP54"
+)
+
+# Create new data frame
+df <- dfUncleaned[, intersect(variables, names(dfUncleaned))]
+df <- df %>% filter(REGION !="0")
+# Check which requested variables are unavailable
+setdiff(variables, names(df))
+
+# Convert numerical variables to numeric
+numeric_vars <- setdiff(names(df), c("INSTNM", "STABBR"))
+
+df[numeric_vars] <- lapply(df[numeric_vars],
+                           function(x) as.numeric(as.character(x)))
+
+# Filter institutions
+df <- subset(df, CONTROL %in% c(1, 2) & ICLEVEL == 1)
+
+# Nonemployment rate (10 years after entry)
+df$NONEMP_RATE <- df$COUNT_NWNE_P10 /
+  (df$COUNT_NWNE_P10 + df$COUNT_WNE_P10)
+
+# Nonemployment rate (3 years after completion)
+df$NONEMP_RATE_3YR <- df$COUNT_NWNE_3YR /
+  (df$COUNT_NWNE_3YR + df$COUNT_WNE_3YR)
+
+# Combined net price
+df$NETPRICE <- ifelse(df$CONTROL == 1,
+                     df$NPT4_PUB, df$NPT4_PRIV)
+
+# STEM degree proportion
+df$STEM <- df$PCIP11 + df$PCIP14 +
+           df$PCIP26 + df$PCIP27 + df$PCIP40
+
+# Institution type
+df$InstitutionType <- factor(df$CONTROL,
+                            levels = c(1, 2),
+                            labels = c("Public", "Private"))
+
+# Outstanding federal debt per borrower
+df$DEBT_PER_BORROWER <- df$LPSTAFFORD_AMT / df$LPSTAFFORD_CNT
+
+# Exclude zero enrollment before taking logarithm
+df <- subset(df, UGDS > 0)
+
+# Replace undefined ratios with missing values
+df$NONEMP_RATE[!is.finite(df$NONEMP_RATE)] <- NA
+df$NONEMP_RATE_3YR[!is.finite(df$NONEMP_RATE_3YR)] <- NA
+df$DEBT_PER_BORROWER[!is.finite(df$DEBT_PER_BORROWER)] <- NA
+
+# Examine new data frame
+dim(df)
+
+# Number of institutions by type
+table(df$InstitutionType)
+
+# Percentage of missing observations by variable
+sort(round(colMeans(is.na(df)) * 100, 2),
+     decreasing = TRUE)
+```
+
+```{r dataframe}
+# Filter institutions
+df <- subset(df, CONTROL %in% c(1, 2) & ICLEVEL == 1)
+
+# Convert quantitative variables to numeric
+vars <- c(
+  "MD_EARN_WNE_P10", "GRAD_DEBT_MDN",
+  "COUNT_NWNE_3YR", "COUNT_WNE_3YR",
+  "COSTT4_A", "NPT4_PUB", "NPT4_PRIV",
+  "PCTFLOAN", "INEXPFTE", "TUITFTE", "AVGFACSAL",
+  "ADM_RATE", "PCTPELL", "UGDS", "FIRST_GEN",
+  "PCIP11", "PCIP14", "PCIP26", "PCIP27",
+  "PCIP40", "PCIP52"
+)
+
+df[vars] <- lapply(df[vars], as.numeric)
+
+# Nonemployment rate
+df$NONEMP_RATE <- df$COUNT_NWNE_3YR /
+  (df$COUNT_NWNE_3YR + df$COUNT_WNE_3YR)
+
+# Combined net price
+df$NETPRICE <- ifelse(df$CONTROL == 1,
+                     df$NPT4_PUB, df$NPT4_PRIV)
+
+# STEM degree proportionrs
+df$STEM <- df$PCIP11 + df$PCIP14 +
+           df$PCIP26 + df$PCIP27 + df$PCIP40
+
+# Institution type
+df$InstitutionType <- factor(df$CONTROL,
+                            levels = c(1, 2),
+                            labels = c("Public", "Private"))
+
+# Exclude zero enrollment before taking logarithm
+df <- subset(df, UGDS > 0)
+```
+
+```{r Pooled Basic Multivariate Multiple Regression}
+# Multivariate multiple regression
+fit <- lm(
+  cbind(MD_EARN_WNE_P10, NONEMP_RATE, GRAD_DEBT_MDN) ~
+    InstitutionType +
+    COSTT4_A + NETPRICE + PCTFLOAN +
+    INEXPFTE + TUITFTE + AVGFACSAL +
+    ADM_RATE + PCTPELL + log(UGDS) +
+    FIRST_GEN + factor(REGION) + STEM + PCIP52,
+  data = df
+)
+
+summary(fit)
+```
+
+```{r Pooled interaction}
+fit_interaction <- lm(
+  cbind(MD_EARN_WNE_P10, NONEMP_RATE, GRAD_DEBT_MDN) ~
+    InstitutionType * (
+      COSTT4_A + NETPRICE + PCTFLOAN +
+      INEXPFTE + TUITFTE + AVGFACSAL
+    ) +
+    ADM_RATE + PCTPELL + log(UGDS) +
+    FIRST_GEN + factor(REGION) + STEM + PCIP52,
+  data = df
+)
+
+anova(fit, fit_interaction, test = "Pillai")
+```
+```{r Pooled PCA}
+
+# Use the same observations as the original regression
+d <- df[rownames(model.frame(fit)), ]
+
+# Financial predictors
+financial <- c("COSTT4_A", "NETPRICE", "PCTFLOAN",
+               "INEXPFTE", "TUITFTE", "AVGFACSAL")
+
+# Principal component analysis
+pca <- prcomp(d[financial], center = TRUE, scale. = TRUE)
+
+summary(pca)
+
+# Principal component loadings
+round(pca$rotation, 3)
+
+# Scree plot
+plot(pca, type = "l")
+
+# Cumulative proportion of variance explained
+cumsum(pca$sdev^2 / sum(pca$sdev^2))
+```
+
+```{r Pooled Cross Validation}
+set.seed(632)
+multiv_formula <- cbind(MD_EARN_WNE_P10, NONEMP_RATE, GRAD_DEBT_MDN) ~
+    InstitutionType * (
+      COSTT4_A + NETPRICE + PCTFLOAN +
+      INEXPFTE + TUITFTE + AVGFACSAL
+    ) +
+    ADM_RATE + PCTPELL + log(UGDS) +
+    FIRST_GEN + factor(REGION) + STEM + PCIP52
+outcomes <- c("MD_EARN_WNE_P10", "NONEMP_RATE", "GRAD_DEBT_MDN")
+
+oof_preds <- matrix(NA, nrow = nrow(df), ncol = 3, dimnames = list(NULL, outcomes))
+
+set.seed(632)
+
+multiv_formula <- 
+  cbind(MD_EARN_WNE_P10, NONEMP_RATE, GRAD_DEBT_MDN) ~
+    InstitutionType * (
+      COSTT4_A + NETPRICE + PCTFLOAN +
+      INEXPFTE + TUITFTE + AVGFACSAL
+    ) +
+    ADM_RATE + PCTPELL + log(UGDS) +
+    FIRST_GEN + factor(REGION) + STEM + PCIP52
+
+outcomes <- c("MD_EARN_WNE_P10", "NONEMP_RATE", "GRAD_DEBT_MDN")
+
+# Remove incomplete observations for model variables only
+cv_data <- df[complete.cases(df[all.vars(multiv_formula)]), ]
+
+oof_preds <- matrix(NA, nrow = nrow(cv_data), ncol = 3,
+                    dimnames = list(NULL, outcomes))
+
+k <- 5
+folds <- sample(rep(1:k, length.out = nrow(cv_data)))
+
+for (i in 1:k) {
+  cv_fit <- lm(multiv_formula, data = cv_data[folds != i, ])
+
+  oof_preds[folds == i, ] <- 
+    predict(cv_fit, newdata = cv_data[folds == i, ])
+}
+
+actuals <- as.matrix(cv_data[, outcomes])
+
+cv_metrics <- data.frame(
+  Outcome = outcomes,
+  CV_RMSE = sqrt(colMeans((actuals - oof_preds)^2)),
+  CV_R2 = 1 - colSums((actuals - oof_preds)^2) /
+    colSums(scale(actuals, center = TRUE, scale = FALSE)^2)
+)
+
+cv_metrics
+```
+
+```{r comparison between CV and actual}
+# In-sample predictions and actual values
+predictions <- fitted(fit_interaction)
+actual <- model.response(model.frame(fit_interaction))
+
+# Compare in-sample and cross-validation performance
+comparison <- data.frame(
+  Outcome = outcomes,
+  Training_RMSE = sqrt(colMeans((actual - predictions)^2)),
+  CV_RMSE = cv_metrics$CV_RMSE,
+  Training_R2 = sapply(summary(fit_interaction),
+                       function(x) x$r.squared),
+  CV_R2 = cv_metrics$CV_R2
+)
+
+# Calculate differences
+comparison$RMSE_Increase <- comparison$CV_RMSE - 
+  comparison$Training_RMSE
+
+comparison$R2_Decrease <- comparison$Training_R2 - 
+  comparison$CV_R2
+
+comparison
+
+barplot(
+  t(as.matrix(comparison[, c("Training_R2", "CV_R2")])),
+  beside = TRUE,
+  names.arg = c("Earnings", "Nonemployment", "Debt"),
+  col = c("steelblue", "orange"),
+  ylim = c(0, 1),
+  ylab = "R-squared",
+  main = "In-Sample vs. Cross-Validation Performance"
+)
+
+legend("topright",
+       legend = c("Training", "Cross-Validation"),
+       fill = c("steelblue", "orange"))
+```
+
+```{r Robust Regression}
+
+robust_fits <- lapply(outcomes, function(y) {
+  rlm(
+    update(multiv_formula, paste(y, "~ .")),
+    data = cv_data,
+    psi = psi.huber,
+    k = 1.345,
+    maxit = 100
+  )
+})
+
+
+names(robust_fits) <- outcomes
+
+lapply(robust_fits, summary)
+
+ols_fit <- lm(multiv_formula, data = cv_data)
+
+for (y in outcomes) {
+  print(y)
+
+  comparison <- cbind(
+    OLS = coef(ols_fit)[, y],
+    Huber = coef(robust_fits[[y]])
+  )
+
+  print(round(comparison, 4))
+}
+```
+
+```{r Pooled Bootstrapping}
+set.seed(632)
+
+B <- 5000
+
+X <- model.matrix(fit_interaction)
+Y <- model.response(model.frame(fit_interaction))
+
+n <- nrow(X)
+
+boot_coefs <- replicate(B, {
+  idx <- sample(1:n, n, replace = TRUE)
+
+  lm.fit(X[idx, ], Y[idx, ])$coefficients
+})
+boot_se <- apply(boot_coefs, c(1, 2), sd, na.rm = TRUE)
+
+boot_lower <- apply(boot_coefs, c(1, 2),
+                    quantile, probs = 0.025, na.rm = TRUE)
+
+boot_upper <- apply(boot_coefs, c(1, 2),
+                    quantile, probs = 0.975, na.rm = TRUE)
+
+boot_mean <- apply(boot_coefs, c(1, 2), mean, na.rm = TRUE)
+for (y in colnames(Y)) {
+  print(y)
+
+  results <- cbind(
+    OLS = coef(fit_interaction)[, y],
+    Bootstrap_Mean = boot_mean[, y],
+    Bootstrap_SE = boot_se[, y],
+    Lower_95 = boot_lower[, y],
+    Upper_95 = boot_upper[, y]
+  )
+
+  print(round(results, 4))
+}
+ols_se <- sapply(summary(fit_interaction),
+                 function(x) coef(x)[, 2])
+
+colnames(ols_se) <- colnames(Y)
+
+for (y in colnames(Y)) {
+  print(y)
+
+  print(round(cbind(
+    OLS_SE = ols_se[, y],
+    Bootstrap_SE = boot_se[, y],
+    SE_Ratio = boot_se[, y] / ols_se[, y]
+  ), 4))
+}
+par(mfrow = c(1, 3))
+
+for (y in colnames(Y)) {
+  hist(boot_coefs["INEXPFTE", y, ],
+       main = y,
+       xlab = "Instructional expenditure coefficient",
+       breaks = 40)
+
+  abline(v = coef(fit_interaction)["INEXPFTE", y],
+         col = "red", lwd = 2)
+
+  abline(v = c(boot_lower["INEXPFTE", y],
+               boot_upper["INEXPFTE", y]),
+         col = "blue", lty = 2, lwd = 2)
+}
+
+par(mfrow = c(1, 1))
+```
+
+
