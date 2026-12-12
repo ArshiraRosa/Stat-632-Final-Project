@@ -2,7 +2,7 @@
 
 
 Process: 
-1. Both preliminary pooled and seperate public/private schools were made. Variables selection was elementary, so I expect changes to those sections. 
+1. Both preliminary pooled and seperate public/private schools were made. I selected just some basic variables so I expect changes to those sections. 
 2. One set was done with Prinicipal component regression and one without, and the pooled group had one group with and without interaction terms
 3. Each set included Multivariate Multiple Regression, then cross validation, bootstrapping, and robust regression was done.
 4. In total there were 8 sets, Pooled + PCR + Interaction, Pooled + Interaction, Pooled + PCR, Pooled, Public + PCR, Public, Private + PCR, Private
