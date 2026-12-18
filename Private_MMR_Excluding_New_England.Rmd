@@ -1,0 +1,633 @@
+---
+title: "Private Multivariate Multiple Regression Final"
+output: html_document
+date: "2026-12-17"
+---
+
+The analysis is restricted to private nonprofit four-year institutions in regions 2–9, excluding New England (region 1) as a sensitivity specification due to unusually high reported ten-year nonemployment rates. Region 0 remains excluded. The cause of the regional anomaly has not been confirmed.
+
+```{r setup, include=FALSE}
+setwd("C:/Users/olive/OneDrive/Documents/UMass Amherst Stats Fall 2026/Stat 632/Final Project")
+library(caret)
+library(factoextra)
+library(ggplot2)
+library(dplyr)
+library(MASS)
+dfUncleaned <- read.csv(
+  "Most-Recent-Cohorts-Institution_05192025.csv",
+  na.strings = c("NA", "NULL", "PrivacySuppressed", "")
+)
+variables <- c(
+  # Economic outcomes and nonemployment counts
+  "MD_EARN_WNE_P10", "COUNT_NWNE_P10", "COUNT_WNE_P10",
+  "GRAD_DEBT_MDN",
+
+  # Financial predictors and source variables
+  "COSTT4_A", "PCTFLOAN", "INEXPFTE", "TUITFTE", "AVGFACSAL",
+  "PPLUS_PCT_LOW", "PPLUS_PCT_HIGH", "ENDOWEND",
+
+  # Net prices and student counts for the low- and high-income groups
+  "NPT41_PUB", "NPT42_PUB", "NPT44_PUB", "NPT45_PUB",
+  "NPT41_PRIV", "NPT42_PRIV", "NPT44_PRIV", "NPT45_PRIV",
+  "NUM41_PUB", "NUM42_PUB", "NUM44_PUB", "NUM45_PUB",
+  "NUM41_PRIV", "NUM42_PRIV", "NUM44_PRIV", "NUM45_PRIV",
+
+  # Controls and STEM components
+  "ADM_RATE", "PCTPELL", "UGDS", "FIRST_GEN", "REGION",
+  "PCIP11", "PCIP14", "PCIP26", "PCIP27", "PCIP40", "PCIP52",
+
+  # Identification and grouping
+  "CONTROL", "ICLEVEL", "UNITID", "INSTNM", "STABBR"
+)
+
+# Check required columns before selecting them
+missing_vars <- setdiff(variables, names(dfUncleaned))
+if (length(missing_vars) > 0) {
+  stop("Missing Scorecard columns: ", paste(missing_vars, collapse = ", "))
+}
+df <- dfUncleaned[, variables]
+
+# Convert numerical variables to numeric
+numeric_vars <- setdiff(names(df), c("INSTNM", "STABBR"))
+df[numeric_vars] <- lapply(df[numeric_vars],
+                           function(x) as.numeric(as.character(x)))
+
+# Filter institutions and exclude zero enrollment
+# Region 0 and New England (region 1) are excluded.
+df <- subset(df, CONTROL %in% c(1, 2) & ICLEVEL == 1 &
+               REGION %in% 2:9 & UGDS > 0)
+
+# Verify that the geographical restriction applies to all analyses
+stopifnot(all(df$REGION %in% 2:9))
+
+# Nonemployment rate (10 years after entry)
+df$NONEMP_RATE <- df$COUNT_NWNE_P10 /
+  (df$COUNT_NWNE_P10 + df$COUNT_WNE_P10)
+
+# Midpoint of the estimated Parent PLUS borrowing range
+df$PARENT_PLUS_MID <- (df$PPLUS_PCT_LOW + df$PPLUS_PCT_HIGH) / 2
+
+# Student-count-weighted average net price for two income brackets.
+# A bracket with zero students contributes zero, even if its price is NA.
+# A missing count or a missing price for a nonempty bracket yields NA.
+weighted_netprice <- function(p1, p2, n1, n2) {
+  (ifelse(n1 == 0, 0, p1 * n1) +
+     ifelse(n2 == 0, 0, p2 * n2)) / (n1 + n2)
+}
+
+# Low-income group: $0-$48,000 (brackets 1 and 2)
+low_pub <- with(df, weighted_netprice(NPT41_PUB, NPT42_PUB,
+                                     NUM41_PUB, NUM42_PUB))
+low_priv <- with(df, weighted_netprice(NPT41_PRIV, NPT42_PRIV,
+                                      NUM41_PRIV, NUM42_PRIV))
+
+# High-income group: above $75,000 (brackets 4 and 5)
+high_pub <- with(df, weighted_netprice(NPT44_PUB, NPT45_PUB,
+                                      NUM44_PUB, NUM45_PUB))
+high_priv <- with(df, weighted_netprice(NPT44_PRIV, NPT45_PRIV,
+                                       NUM44_PRIV, NUM45_PRIV))
+
+# High-income minus low-income average net price, in dollars
+df$NETPRICE_GAP <- ifelse(df$CONTROL == 1,
+                          high_pub - low_pub, high_priv - low_priv)
+
+# Natural log of fiscal year-end endowment per undergraduate student.
+# Zero or negative endowments are missing because log is undefined there.
+df$LOG_ENDOW_PER_UG <- log(ifelse(df$ENDOWEND > 0,
+                                 df$ENDOWEND / df$UGDS, NA_real_))
+
+# STEM degree proportion
+df$STEM <- df$PCIP11 + df$PCIP14 +
+           df$PCIP26 + df$PCIP27 + df$PCIP40
+
+# Institution type
+df$InstitutionType <- factor(df$CONTROL,
+                            levels = c(1, 2),
+                            labels = c("Public", "Private"))
+
+# Replace undefined derived values with missing values
+for (v in c("NONEMP_RATE", "PARENT_PLUS_MID", "NETPRICE_GAP",
+            "LOG_ENDOW_PER_UG")) {
+  df[[v]][!is.finite(df[[v]])] <- NA_real_
+}
+
+# Model variables
+outcomes <- c("MD_EARN_WNE_P10", "NONEMP_RATE", "GRAD_DEBT_MDN")
+financial <- c(
+  "COSTT4_A", "PCTFLOAN", "INEXPFTE", "TUITFTE", "AVGFACSAL",
+  "PARENT_PLUS_MID", "NETPRICE_GAP", "LOG_ENDOW_PER_UG"
+)
+controls <- c("ADM_RATE", "PCTPELL", "UGDS", "FIRST_GEN", "REGION",
+              "STEM", "PCIP52")
+
+# Examine new data frame and sample sizes
+dim(df)
+table(df$InstitutionType)
+
+# Percentage missing for model variables in private institutions
+sort(round(colMeans(is.na(df[df$InstitutionType == "Private",
+                            c(outcomes, financial, controls)])) * 100, 2),
+     decreasing = TRUE)
+
+```
+
+
+
+The financial PCA uses all eight predictors. The reduced PCR retains three principal components, as in the original analysis; the full PCR uses all eight. All subsequent models use the complete-case MMR sample. Net-price groups are weighted by the number of students represented in each income bracket. Nonpositive endowments are excluded from the log transformation.
+
+```{r Private Multivariate Multiple Regression}
+mean(df$MD_EARN_WNE_P10[df$InstitutionType == "Private"], na.rm = TRUE)
+mean(df$NONEMP_RATE[df$InstitutionType == "Private"], na.rm = TRUE)
+mean(df$GRAD_DEBT_MDN[df$InstitutionType == "Private"], na.rm = TRUE)
+PrivateMMR <- lm(
+  cbind(MD_EARN_WNE_P10, NONEMP_RATE, GRAD_DEBT_MDN) ~
+    COSTT4_A + PCTFLOAN + INEXPFTE + TUITFTE + AVGFACSAL +
+    PARENT_PLUS_MID + NETPRICE_GAP + LOG_ENDOW_PER_UG +
+    ADM_RATE + PCTPELL + log(UGDS) +
+    FIRST_GEN + factor(REGION) + STEM + PCIP52,
+  data = df, subset = (InstitutionType == "Private")
+  )
+  
+summary(PrivateMMR)
+
+# Complete-case regression sample
+nobs(PrivateMMR)
+
+# Missingness by model variable before complete-case filtering
+sort(round(colMeans(is.na(df[df$InstitutionType == "Private",
+                            c(outcomes, financial, controls)])) * 100, 2),
+     decreasing = TRUE)
+```
+
+```{r Private MMR CV}
+set.seed(632)
+
+# Use the same observations as the original regression
+d_private <- df[rownames(model.frame(PrivateMMR)), ]
+stopifnot(all(d_private$REGION %in% 2:9))
+
+outcomes <- c("MD_EARN_WNE_P10", "NONEMP_RATE", "GRAD_DEBT_MDN")
+
+# Regression formula
+private_formula <- formula(PrivateMMR)
+
+# Create five folds
+k <- 5
+# Ensure each region is represented in every training sample
+region_counts <- table(d_private$REGION)
+if (any(region_counts < 2) || nrow(d_private) < k) {
+  stop("Insufficient observations in a region for five-fold CV; review the private complete-case sample.")
+}
+
+# Random balanced folds; redraw if a region is absent from training
+valid_folds <- FALSE
+for (attempt in 1:10000) {
+  folds <- sample(rep(1:k, length.out = nrow(d_private)))
+  if (all(rowSums(table(d_private$REGION, folds) > 0) >= 2)) {
+    valid_folds <- TRUE
+    break
+  }
+}
+if (!valid_folds) stop("Unable to create folds containing all regions in training.")
+
+# Store out-of-sample predictions
+oof_private <- matrix(NA, nrow = nrow(d_private), ncol = 3,
+                      dimnames = list(NULL, outcomes))
+
+# Cross-validation
+for (i in 1:k) {
+  train <- d_private[folds != i, ]
+  test <- d_private[folds == i, ]
+
+  cv_fit <- lm(private_formula, data = train)
+
+  oof_private[folds == i, ] <- predict(cv_fit, newdata = test)
+}
+
+# Actual outcomes
+actuals <- as.matrix(d_private[, outcomes])
+
+# Cross-validation results
+private_cv_metrics <- data.frame(
+  Outcome = outcomes,
+  CV_RMSE = sqrt(colMeans((actuals - oof_private)^2)),
+  CV_R2 = 1 - colSums((actuals - oof_private)^2) /
+    colSums(scale(actuals, center = TRUE, scale = FALSE)^2)
+)
+
+private_cv_metrics
+private_comparison <- data.frame(
+  Outcome = outcomes,
+  Original_RMSE = sqrt(colMeans(residuals(PrivateMMR)^2)),
+  CV_RMSE = private_cv_metrics$CV_RMSE,
+  Original_R2 = sapply(summary(PrivateMMR),
+                       function(x) x$r.squared),
+  CV_R2 = private_cv_metrics$CV_R2
+)
+
+private_comparison$R2_Decrease <-
+  private_comparison$Original_R2 - private_comparison$CV_R2
+
+private_comparison
+table(d_private$REGION)
+```
+
+```{r Private Bootstrapping}
+set.seed(632)
+
+B <- 5000
+
+# Original private institution regression matrices
+X <- model.matrix(PrivateMMR)
+Y <- model.response(model.frame(PrivateMMR))
+
+n <- nrow(X)
+
+# Bootstrap regression coefficients
+boot_private <- replicate(B, {
+  idx <- sample(1:n, n, replace = TRUE)
+  lm.fit(X[idx, ], Y[idx, ])$coefficients
+})
+
+dimnames(boot_private) <- list(colnames(X), colnames(Y), NULL)
+
+# Bootstrap mean and standard errors
+private_boot_mean <- apply(boot_private, c(1, 2), mean,
+                           na.rm = TRUE)
+
+private_boot_se <- apply(boot_private, c(1, 2), sd,
+                         na.rm = TRUE)
+
+# 95% bootstrap confidence intervals
+private_boot_lower <- apply(boot_private, c(1, 2),
+                            quantile, probs = 0.025,
+                            na.rm = TRUE)
+
+private_boot_upper <- apply(boot_private, c(1, 2),
+                            quantile, probs = 0.975,
+                            na.rm = TRUE)
+
+# Original OLS standard errors
+private_ols_se <- sapply(summary(PrivateMMR), function(x) {
+  se <- coef(x)[, 2]
+  se[match(colnames(X), names(se))]
+})
+
+rownames(private_ols_se) <- colnames(X)
+colnames(private_ols_se) <- colnames(Y)
+
+# Compare original and bootstrap results
+for (y in colnames(Y)) {
+  print(y)
+
+  comparison <- cbind(
+    OLS = coef(PrivateMMR)[, y],
+    Bootstrap_Mean = private_boot_mean[, y],
+    OLS_SE = private_ols_se[, y],
+    Bootstrap_SE = private_boot_se[, y],
+    SE_Ratio = private_boot_se[, y] / private_ols_se[, y],
+    Lower_95 = private_boot_lower[, y],
+    Upper_95 = private_boot_upper[, y]
+  )
+
+  print(round(comparison, 4))
+}
+
+# Check for unestimable bootstrap coefficients
+apply(is.na(boot_private), c(1, 2), sum)
+```
+```{r Private RR}
+library(MASS)
+
+# Use the same observations as the original regression
+d_private <- df[rownames(model.frame(PrivateMMR)), ]
+
+outcomes <- c("MD_EARN_WNE_P10", "NONEMP_RATE", "GRAD_DEBT_MDN")
+
+# Huber robust regression
+PrivateRobust <- lapply(outcomes, function(y) {
+  rlm(
+    update(formula(PrivateMMR), paste(y, "~ .")),
+    data = d_private,
+    psi = psi.huber,
+    k = 1.345,
+    maxit = 100
+  )
+})
+
+names(PrivateRobust) <- outcomes
+
+# Regression summaries
+lapply(PrivateRobust, summary)
+
+# Compare OLS and Huber coefficients
+for (y in outcomes) {
+  print(y)
+
+  comparison <- cbind(
+    OLS = coef(PrivateMMR)[, y],
+    Huber = coef(PrivateRobust[[y]]),
+    Difference = coef(PrivateRobust[[y]]) -
+      coef(PrivateMMR)[, y]
+  )
+
+  print(round(comparison, 4))
+}
+
+# Number of downweighted observations
+sapply(PrivateRobust, function(x) sum(x$w < 1))
+
+# Average observation weight
+
+sapply(PrivateRobust, function(x) mean(x$w))
+
+# Distribution of Huber weights
+par(mfrow = c(1, 3))
+
+for (y in outcomes) {
+  hist(PrivateRobust[[y]]$w,
+       main = y,
+       xlab = "Huber Weight",
+       col = "steelblue",
+       breaks = 20)
+}
+
+par(mfrow = c(1, 1))
+```
+
+```{r Private PCA}
+# Use the same observations as PrivateMMR
+d_private <- df[rownames(model.frame(PrivateMMR)), ]
+
+financial <- c(
+  "COSTT4_A", "PCTFLOAN", "INEXPFTE", "TUITFTE", "AVGFACSAL",
+  "PARENT_PLUS_MID", "NETPRICE_GAP", "LOG_ENDOW_PER_UG"
+)
+
+# Principal component analysis
+pca_private <- prcomp(
+  d_private[financial],
+  center = TRUE,
+  scale. = TRUE
+)
+
+summary(pca_private)
+
+# Principal component loadings
+round(pca_private$rotation, 3)
+
+# Scree plot
+fviz_eig(pca_private, addlabels = TRUE)
+
+# Cumulative proportion of variance explained
+cumsum(pca_private$sdev^2 / sum(pca_private$sdev^2))
+
+# Visualize variable contributions
+fviz_pca_var(pca_private, col.var = "contrib")
+```
+```{r Private PCR}
+# Add principal components to data frame
+d_private[paste0("PC", 1:8)] <- as.data.frame(pca_private$x)
+
+# Principal component regression
+PrivatePCR <- lm(
+  cbind(MD_EARN_WNE_P10, NONEMP_RATE, GRAD_DEBT_MDN) ~
+    PC1 + PC2 + PC3 +
+    ADM_RATE + PCTPELL + log(UGDS) +
+    FIRST_GEN + factor(REGION) + STEM + PCIP52,
+  data = d_private
+)
+
+summary(PrivatePCR)
+```
+```{r Hypothesis Testing}
+PrivatePCR_full <- lm(
+  cbind(MD_EARN_WNE_P10, NONEMP_RATE, GRAD_DEBT_MDN) ~
+    PC1 + PC2 + PC3 + PC4 + PC5 + PC6 + PC7 + PC8 +
+    ADM_RATE + PCTPELL + log(UGDS) +
+    FIRST_GEN + factor(REGION) + STEM + PCIP52,
+  data = d_private
+)
+
+anova(PrivatePCR, PrivatePCR_full, test = "Pillai")
+```
+
+```{r Private PCR model comparison}
+data.frame(
+  Outcome = colnames(model.response(model.frame(PrivateMMR))),
+
+  Original_R2 = sapply(summary(PrivateMMR),
+                       function(x) x$r.squared),
+
+  PCR_R2 = sapply(summary(PrivatePCR),
+                  function(x) x$r.squared),
+
+  Original_Adj_R2 = sapply(summary(PrivateMMR),
+                           function(x) x$adj.r.squared),
+
+  PCR_Adj_R2 = sapply(summary(PrivatePCR),
+                      function(x) x$adj.r.squared),
+
+  Original_RMSE = sqrt(colMeans(residuals(PrivateMMR)^2)),
+
+  PCR_RMSE = sqrt(colMeans(residuals(PrivatePCR)^2))
+)
+library(car)
+
+Anova(PrivatePCR, type = 2, test.statistic = "Pillai")
+```
+
+```{r PCR Private}
+# Store out-of-sample PCR predictions
+oof_private_pcr <- matrix(
+  NA, nrow = nrow(d_private), ncol = 3,
+  dimnames = list(NULL, outcomes)
+)
+
+financial <- c(
+  "COSTT4_A", "PCTFLOAN", "INEXPFTE", "TUITFTE", "AVGFACSAL",
+  "PARENT_PLUS_MID", "NETPRICE_GAP", "LOG_ENDOW_PER_UG"
+)
+
+# Cross-validation
+for (i in 1:k) {
+
+  train <- d_private[folds != i, ]
+  test <- d_private[folds == i, ]
+
+  # PCA using training data only
+  pca_cv <- prcomp(train[financial],
+                   center = TRUE, scale. = TRUE)
+
+  # Training principal components
+  train[c("PC1", "PC2", "PC3")] <-
+    as.data.frame(pca_cv$x[, 1:3])
+
+  # Transform testing data using training PCA
+  test[c("PC1", "PC2", "PC3")] <-
+    as.data.frame(predict(pca_cv, test[financial])[, 1:3])
+
+  # Fit PCR
+  cv_pcr <- lm(formula(PrivatePCR), data = train)
+
+  # Out-of-sample predictions
+  oof_private_pcr[folds == i, ] <-
+    predict(cv_pcr, newdata = test)
+}
+
+# Actual outcomes
+actuals <- as.matrix(d_private[, outcomes])
+
+# PCR cross-validation metrics
+private_pcr_cv_metrics <- data.frame(
+  Outcome = outcomes,
+  CV_RMSE = sqrt(colMeans((actuals - oof_private_pcr)^2)),
+  CV_R2 = 1 - colSums((actuals - oof_private_pcr)^2) /
+    colSums(scale(actuals, center = TRUE, scale = FALSE)^2)
+)
+
+private_pcr_cv_metrics
+
+# Compare original regression and PCR
+private_pcr_comparison <- data.frame(
+  Outcome = outcomes,
+  MMR_CV_RMSE = private_cv_metrics$CV_RMSE,
+  PCR_CV_RMSE = private_pcr_cv_metrics$CV_RMSE,
+  MMR_CV_R2 = private_cv_metrics$CV_R2,
+  PCR_CV_R2 = private_pcr_cv_metrics$CV_R2
+)
+
+# Percentage improvement in RMSE
+private_pcr_comparison$RMSE_Improvement <- 
+  100 * (1 - private_pcr_comparison$PCR_CV_RMSE /
+    private_pcr_comparison$MMR_CV_RMSE)
+
+# Improvement in R-squared
+private_pcr_comparison$R2_Improvement <-
+  private_pcr_comparison$PCR_CV_R2 -
+  private_pcr_comparison$MMR_CV_R2
+
+private_pcr_comparison
+```
+```{r Private PCR Bootstrapping}
+set.seed(632)
+
+B <- 5000
+
+# Private PCR regression matrices (PCA loadings held fixed)
+X <- model.matrix(PrivatePCR)
+Y <- model.response(model.frame(PrivatePCR))
+
+n <- nrow(X)
+
+# Bootstrap regression coefficients
+boot_private_pcr <- replicate(B, {
+  idx <- sample(1:n, n, replace = TRUE)
+  lm.fit(X[idx, ], Y[idx, ])$coefficients
+})
+
+dimnames(boot_private_pcr) <- list(colnames(X), colnames(Y), NULL)
+
+# Bootstrap mean and standard errors
+pcr_boot_mean <- apply(boot_private_pcr, c(1, 2),
+                       mean, na.rm = TRUE)
+
+pcr_boot_se <- apply(boot_private_pcr, c(1, 2),
+                     sd, na.rm = TRUE)
+
+# 95% bootstrap confidence intervals
+pcr_boot_lower <- apply(boot_private_pcr, c(1, 2),
+                        quantile, probs = 0.025, na.rm = TRUE)
+
+pcr_boot_upper <- apply(boot_private_pcr, c(1, 2),
+                        quantile, probs = 0.975, na.rm = TRUE)
+
+# Original PCR standard errors
+pcr_ols_se <- sapply(summary(PrivatePCR), function(x) {
+  se <- coef(x)[, 2]
+  se[match(colnames(X), names(se))]
+})
+
+rownames(pcr_ols_se) <- colnames(X)
+colnames(pcr_ols_se) <- colnames(Y)
+
+# Compare original PCR and bootstrap results
+for (y in colnames(Y)) {
+  print(y)
+
+  comparison <- cbind(
+    PCR = coef(PrivatePCR)[, y],
+    Bootstrap_Mean = pcr_boot_mean[, y],
+    Original_SE = pcr_ols_se[, y],
+    Bootstrap_SE = pcr_boot_se[, y],
+    SE_Ratio = pcr_boot_se[, y] / pcr_ols_se[, y],
+    Lower_95 = pcr_boot_lower[, y],
+    Upper_95 = pcr_boot_upper[, y]
+  )
+
+  print(round(comparison, 4))
+}
+
+# Check for unestimable bootstrap coefficients
+apply(is.na(boot_private_pcr), c(1, 2), sum)
+```
+```{r Private PCR Robust Regression}
+library(MASS)
+
+outcomes <- c("MD_EARN_WNE_P10", "NONEMP_RATE", "GRAD_DEBT_MDN")
+
+# Robust principal component regression
+PrivatePCRRobust <- lapply(outcomes, function(y) {
+  rlm(
+    update(formula(PrivatePCR), paste(y, "~ .")),
+    data = d_private,
+    psi = psi.huber,
+    k = 1.345,
+    maxit = 100
+  )
+})
+
+names(PrivatePCRRobust) <- outcomes
+
+# Regression summaries
+lapply(PrivatePCRRobust, summary)
+
+# Compare original PCR and robust PCR coefficients
+for (y in outcomes) {
+  print(y)
+
+  comparison <- cbind(
+    PCR = coef(PrivatePCR)[, y],
+    Robust_PCR = coef(PrivatePCRRobust[[y]]),
+    Difference = coef(PrivatePCRRobust[[y]]) -
+      coef(PrivatePCR)[, y]
+  )
+
+  print(round(comparison, 4))
+}
+
+# Number of downweighted observations
+sapply(PrivatePCRRobust, function(x) sum(x$w < 1))
+
+# Percentage of downweighted observations
+sapply(PrivatePCRRobust, function(x) mean(x$w < 1) * 100)
+
+# Average observation weight
+sapply(PrivatePCRRobust, function(x) mean(x$w))
+
+# Check convergence
+sapply(PrivatePCRRobust, function(x) x$converged)
+
+# Distribution of Huber weights
+par(mfrow = c(1, 3))
+
+for (y in outcomes) {
+  hist(PrivatePCRRobust[[y]]$w,
+       main = y,
+       xlab = "Huber Weight",
+       col = "steelblue",
+       breaks = 20)
+}
+
+par(mfrow = c(1, 1))
+```

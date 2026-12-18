@@ -1,0 +1,1404 @@
+---
+title: "Pooled Multivariate Multiple Regression Final"
+output: html_document
+date: "2026-12-17"
+---
+
+# Data preparation
+
+The sample includes public and private nonprofit four-year institutions in regions 2–9, excluding region 0 and New England (region 1). New England is excluded for this sensitivity specification because the reported ten-year nonemployment counts show an unusually high regional pattern; the underlying data issue has not been confirmed.
+The dependent variables are 10-year median earnings, 10-year nonemployment among non-enrolled former students, and median federal debt among completers. The 10-year measure is retained rather than overwritten with the three-year measure so that this analysis is consistent with the separate public and private models.
+
+Both pooled models use the same eight financial predictors and seven controls as the updated public analysis, plus institution type. Net-price groups are weighted by the number of students represented in each income bracket. Nonpositive endowments are treated as missing for the logarithmic transformation. PCA uses all eight financial predictors; reduced PCR retains three components and full PCR uses all eight.
+
+```{r setup, include=FALSE}
+setwd("C:/Users/olive/OneDrive/Documents/UMass Amherst Stats Fall 2026/Stat 632/Final Project")
+knitr::opts_knit$set(root.dir = getwd())
+library(caret)
+library(factoextra)
+library(ggplot2)
+library(dplyr)
+library(MASS)
+library(car)
+dfUncleaned <- read.csv(
+  "Most-Recent-Cohorts-Institution_05192025.csv",
+  na.strings = c("NA", "NULL", "PrivacySuppressed", "")
+)
+variables <- c(
+  # Economic outcomes and nonemployment counts
+  "MD_EARN_WNE_P10", "COUNT_NWNE_P10", "COUNT_WNE_P10",
+  "GRAD_DEBT_MDN",
+
+  # Financial predictors and source variables
+  "COSTT4_A", "PCTFLOAN", "INEXPFTE", "TUITFTE", "AVGFACSAL",
+  "PPLUS_PCT_LOW", "PPLUS_PCT_HIGH", "ENDOWEND",
+
+  # Net prices and student counts for the low- and high-income groups
+  "NPT41_PUB", "NPT42_PUB", "NPT44_PUB", "NPT45_PUB",
+  "NPT41_PRIV", "NPT42_PRIV", "NPT44_PRIV", "NPT45_PRIV",
+  "NUM41_PUB", "NUM42_PUB", "NUM44_PUB", "NUM45_PUB",
+  "NUM41_PRIV", "NUM42_PRIV", "NUM44_PRIV", "NUM45_PRIV",
+
+  # Controls and STEM components
+  "ADM_RATE", "PCTPELL", "UGDS", "FIRST_GEN", "REGION",
+  "PCIP11", "PCIP14", "PCIP26", "PCIP27", "PCIP40", "PCIP52",
+
+  # Identification and grouping
+  "CONTROL", "ICLEVEL", "UNITID", "INSTNM", "STABBR"
+)
+
+# Check required columns before selecting them
+missing_vars <- setdiff(variables, names(dfUncleaned))
+if (length(missing_vars) > 0) {
+  stop("Missing Scorecard columns: ", paste(missing_vars, collapse = ", "))
+}
+df <- dfUncleaned[, variables]
+
+# Convert numerical variables to numeric
+numeric_vars <- setdiff(names(df), c("INSTNM", "STABBR"))
+df[numeric_vars] <- lapply(df[numeric_vars],
+                           function(x) as.numeric(as.character(x)))
+
+# Filter institutions and exclude zero enrollment
+# Region 0 and New England (region 1) are excluded.
+df <- subset(df, CONTROL %in% c(1, 2) & ICLEVEL == 1 &
+               REGION %in% 2:9 & UGDS > 0)
+
+# Verify the geographic restriction before any models are fitted
+stopifnot(all(df$REGION %in% 2:9))
+
+# Nonemployment rate (10 years after entry)
+df$NONEMP_RATE <- df$COUNT_NWNE_P10 /
+  (df$COUNT_NWNE_P10 + df$COUNT_WNE_P10)
+
+# Midpoint of the estimated Parent PLUS borrowing range
+df$PARENT_PLUS_MID <- (df$PPLUS_PCT_LOW + df$PPLUS_PCT_HIGH) / 2
+
+# Student-count-weighted average net price for two income brackets.
+# A bracket with zero students contributes zero, even if its price is NA.
+# A missing count or a missing price for a nonempty bracket yields NA.
+weighted_netprice <- function(p1, p2, n1, n2) {
+  (ifelse(n1 == 0, 0, p1 * n1) +
+     ifelse(n2 == 0, 0, p2 * n2)) / (n1 + n2)
+}
+
+# Low-income group: $0-$48,000 (brackets 1 and 2)
+low_pub <- with(df, weighted_netprice(NPT41_PUB, NPT42_PUB,
+                                     NUM41_PUB, NUM42_PUB))
+low_priv <- with(df, weighted_netprice(NPT41_PRIV, NPT42_PRIV,
+                                      NUM41_PRIV, NUM42_PRIV))
+
+# High-income group: above $75,000 (brackets 4 and 5)
+high_pub <- with(df, weighted_netprice(NPT44_PUB, NPT45_PUB,
+                                      NUM44_PUB, NUM45_PUB))
+high_priv <- with(df, weighted_netprice(NPT44_PRIV, NPT45_PRIV,
+                                       NUM44_PRIV, NUM45_PRIV))
+
+# High-income minus low-income average net price, in dollars
+df$NETPRICE_GAP <- ifelse(df$CONTROL == 1,
+                          high_pub - low_pub, high_priv - low_priv)
+
+# Natural log of fiscal year-end endowment per undergraduate student.
+# Zero or negative endowments are missing because log is undefined there.
+df$LOG_ENDOW_PER_UG <- log(ifelse(df$ENDOWEND > 0,
+                                 df$ENDOWEND / df$UGDS, NA_real_))
+
+# STEM degree proportion
+df$STEM <- df$PCIP11 + df$PCIP14 +
+           df$PCIP26 + df$PCIP27 + df$PCIP40
+
+# Institution type
+df$InstitutionType <- factor(df$CONTROL,
+                            levels = c(1, 2),
+                            labels = c("Public", "Private"))
+
+# Replace undefined derived values with missing values
+for (v in c("NONEMP_RATE", "PARENT_PLUS_MID", "NETPRICE_GAP",
+            "LOG_ENDOW_PER_UG")) {
+  df[[v]][!is.finite(df[[v]])] <- NA_real_
+}
+
+# Examine new data frame and sample sizes
+dim(df)
+table(df$InstitutionType)
+
+# Missingness among the variables used by the pooled models
+model_variables <- c(
+  "MD_EARN_WNE_P10", "NONEMP_RATE", "GRAD_DEBT_MDN",
+  "COSTT4_A", "PCTFLOAN", "INEXPFTE", "TUITFTE", "AVGFACSAL",
+  "PARENT_PLUS_MID", "NETPRICE_GAP", "LOG_ENDOW_PER_UG",
+  "ADM_RATE", "PCTPELL", "UGDS", "FIRST_GEN", "REGION", "STEM", "PCIP52"
+)
+sort(round(colMeans(is.na(df[model_variables])) * 100, 2),
+     decreasing = TRUE)
+
+# Missingness by institution type
+for (type in levels(df$InstitutionType)) {
+  print(type)
+  print(sort(round(colMeans(is.na(df[df$InstitutionType == type,
+                                    model_variables])) * 100, 2),
+             decreasing = TRUE))
+}
+```
+
+```{r pooled-analysis-sample}
+# The same complete-case sample is used for every model
+outcomes <- c("MD_EARN_WNE_P10", "NONEMP_RATE", "GRAD_DEBT_MDN")
+
+financial <- c(
+  "COSTT4_A", "PCTFLOAN", "INEXPFTE", "TUITFTE", "AVGFACSAL",
+  "PARENT_PLUS_MID", "NETPRICE_GAP", "LOG_ENDOW_PER_UG"
+)
+pooled_formula <- cbind(MD_EARN_WNE_P10, NONEMP_RATE, GRAD_DEBT_MDN) ~
+  InstitutionType +
+  COSTT4_A + PCTFLOAN + INEXPFTE + TUITFTE + AVGFACSAL +
+  PARENT_PLUS_MID + NETPRICE_GAP + LOG_ENDOW_PER_UG +
+  ADM_RATE + PCTPELL + log(UGDS) +
+  FIRST_GEN + factor(REGION) + STEM + PCIP52
+
+d_pooled <- df[complete.cases(df[all.vars(pooled_formula)]), ]
+d_pooled <- droplevels(d_pooled)
+stopifnot(all(d_pooled$REGION %in% 2:9))
+
+nrow(df)
+nrow(d_pooled)
+table(d_pooled$InstitutionType)
+table(d_pooled$REGION)
+colMeans(d_pooled[outcomes])
+
+# Use identical five-fold splits for all four pooled regressions
+set.seed(632)
+k <- 5
+
+# Each region and institution type must occur in at least two folds.
+# If a category has only one observation, ordinary CV cannot estimate
+# its effect in the fold where that observation is held out.
+if (any(table(d_pooled$REGION) < 2) ||
+    length(unique(d_pooled$InstitutionType)) < 2 ||
+    any(table(d_pooled$InstitutionType) < 2) ||
+    nrow(d_pooled) < k) {
+  stop("Insufficient observations in a region or institution type for five-fold CV; review the complete-case sample.")
+}
+
+# Random balanced folds; redraw if a categorical level is absent from training
+valid_folds <- FALSE
+for (attempt in 1:10000) {
+  folds <- sample(rep(1:k, length.out = nrow(d_pooled)))
+  region_ok <- all(rowSums(table(d_pooled$REGION, folds) > 0) >= 2)
+  type_ok <- all(rowSums(table(d_pooled$InstitutionType, folds) > 0) >= 2)
+  if (region_ok && type_ok) {
+    valid_folds <- TRUE
+    break
+  }
+}
+if (!valid_folds) stop("Unable to create folds containing all categorical levels in training.")
+table(d_pooled$REGION, folds)
+table(d_pooled$InstitutionType, folds)
+```
+
+# Part 1: Pooled regression without interactions
+
+Institution type is included as a main effect, but all financial and control slopes are shared across institution types.
+
+## Multivariate multiple regression
+
+```{r baseline-mmr}
+PooledMMR <- lm(pooled_formula, data = d_pooled)
+summary(PooledMMR)
+car::Anova(PooledMMR, type = 2, test.statistic = "Pillai")
+```
+
+## Five-fold cross-validation
+
+```{r baseline-mmr-cv}
+pooled_formula <- formula(PooledMMR)
+
+# Store out-of-sample predictions
+oof_pooled <- matrix(NA, nrow = nrow(d_pooled), ncol = 3,
+                      dimnames = list(NULL, outcomes))
+
+# Cross-validation
+for (i in 1:k) {
+  train <- d_pooled[folds != i, ]
+  test <- d_pooled[folds == i, ]
+
+  cv_fit <- lm(pooled_formula, data = train)
+
+  oof_pooled[folds == i, ] <- predict(cv_fit, newdata = test)
+}
+
+# Actual outcomes
+actuals <- as.matrix(d_pooled[, outcomes])
+
+# Cross-validation results
+pooled_cv_metrics <- data.frame(
+  Outcome = outcomes,
+  CV_RMSE = sqrt(colMeans((actuals - oof_pooled)^2)),
+  CV_R2 = 1 - colSums((actuals - oof_pooled)^2) /
+    colSums(scale(actuals, center = TRUE, scale = FALSE)^2)
+)
+
+pooled_cv_metrics
+pooled_comparison <- data.frame(
+  Outcome = outcomes,
+  Original_RMSE = sqrt(colMeans(residuals(PooledMMR)^2)),
+  CV_RMSE = pooled_cv_metrics$CV_RMSE,
+  Original_R2 = sapply(summary(PooledMMR),
+                       function(x) x$r.squared),
+  CV_R2 = pooled_cv_metrics$CV_R2
+)
+
+pooled_comparison$R2_Decrease <-
+  pooled_comparison$Original_R2 - pooled_comparison$CV_R2
+
+pooled_comparison
+table(d_pooled$REGION)
+
+pooled_comparison$RMSE_Increase <-
+  pooled_comparison$CV_RMSE - pooled_comparison$Original_RMSE
+pooled_comparison
+
+barplot(
+  t(as.matrix(pooled_comparison[, c("Original_R2", "CV_R2")])),
+  beside = TRUE,
+  names.arg = c("Earnings", "Nonemployment", "Debt"),
+  col = c("steelblue", "orange"),
+  ylim = range(0, 1, pooled_comparison$CV_R2),
+  ylab = "R-squared",
+  main = "In-Sample vs. Cross-Validation Performance"
+)
+legend("topright", legend = c("In-sample", "Cross-validation"),
+       fill = c("steelblue", "orange"))
+```
+
+## MMR pairs bootstrapping
+
+```{r baseline-mmr-bootstrap}
+set.seed(632)
+
+B <- 5000
+
+# Original pooled institution regression matrices
+X <- model.matrix(PooledMMR)
+Y <- model.response(model.frame(PooledMMR))
+
+n <- nrow(X)
+
+# Bootstrap regression coefficients
+boot_pooled <- replicate(B, {
+  idx <- sample(1:n, n, replace = TRUE)
+  lm.fit(X[idx, ], Y[idx, ])$coefficients
+})
+
+dimnames(boot_pooled) <- list(colnames(X), colnames(Y), NULL)
+
+# Bootstrap mean and standard errors
+pooled_boot_mean <- apply(boot_pooled, c(1, 2), mean,
+                           na.rm = TRUE)
+
+pooled_boot_se <- apply(boot_pooled, c(1, 2), sd,
+                         na.rm = TRUE)
+
+# 95% bootstrap confidence intervals
+pooled_boot_lower <- apply(boot_pooled, c(1, 2),
+                            quantile, probs = 0.025,
+                            na.rm = TRUE)
+
+pooled_boot_upper <- apply(boot_pooled, c(1, 2),
+                            quantile, probs = 0.975,
+                            na.rm = TRUE)
+
+# Original OLS standard errors
+pooled_ols_se <- sapply(summary(PooledMMR), function(x) {
+  se <- coef(x)[, 2]
+  se[match(colnames(X), names(se))]
+})
+
+rownames(pooled_ols_se) <- colnames(X)
+colnames(pooled_ols_se) <- colnames(Y)
+
+# Compare original and bootstrap results
+for (y in colnames(Y)) {
+  print(y)
+
+  comparison <- cbind(
+    OLS = coef(PooledMMR)[, y],
+    Bootstrap_Mean = pooled_boot_mean[, y],
+    OLS_SE = pooled_ols_se[, y],
+    Bootstrap_SE = pooled_boot_se[, y],
+    SE_Ratio = pooled_boot_se[, y] / pooled_ols_se[, y],
+    Lower_95 = pooled_boot_lower[, y],
+    Upper_95 = pooled_boot_upper[, y]
+  )
+
+  print(round(comparison, 4))
+}
+
+# Check for unestimable bootstrap coefficients
+apply(is.na(boot_pooled), c(1, 2), sum)
+```
+
+## Huber robust regression
+
+Three separate Huber regressions are fitted using the same observations and predictors as the MMR.
+
+```{r baseline-mmr-robust}
+library(MASS)
+
+outcomes <- c("MD_EARN_WNE_P10", "NONEMP_RATE", "GRAD_DEBT_MDN")
+
+# Huber robust regression
+PooledRobust <- lapply(outcomes, function(y) {
+  rlm(
+    update(formula(PooledMMR), paste(y, "~ .")),
+    data = d_pooled,
+    psi = psi.huber,
+    k = 1.345,
+    maxit = 100
+  )
+})
+
+names(PooledRobust) <- outcomes
+
+# Regression summaries
+lapply(PooledRobust, summary)
+
+# Compare OLS and Huber coefficients
+for (y in outcomes) {
+  print(y)
+
+  comparison <- cbind(
+    OLS = coef(PooledMMR)[, y],
+    Huber = coef(PooledRobust[[y]]),
+    Difference = coef(PooledRobust[[y]]) -
+      coef(PooledMMR)[, y]
+  )
+
+  print(round(comparison, 4))
+}
+
+# Number of downweighted observations
+sapply(PooledRobust, function(x) sum(x$w < 1))
+
+# Average observation weight
+
+sapply(PooledRobust, function(x) mean(x$w))
+
+# Distribution of Huber weights
+par(mfrow = c(1, 3))
+
+for (y in outcomes) {
+  hist(PooledRobust[[y]]$w,
+       main = y,
+       xlab = "Huber Weight",
+       col = "steelblue",
+       breaks = 20)
+}
+
+par(mfrow = c(1, 1))
+```
+
+## Principal component analysis
+
+```{r baseline-pca}
+financial <- c(
+  "COSTT4_A", "PCTFLOAN", "INEXPFTE", "TUITFTE", "AVGFACSAL",
+  "PARENT_PLUS_MID", "NETPRICE_GAP", "LOG_ENDOW_PER_UG"
+)
+
+# Principal component analysis
+pca_pooled <- prcomp(
+  d_pooled[financial],
+  center = TRUE,
+  scale. = TRUE
+)
+
+summary(pca_pooled)
+
+# Principal component loadings
+round(pca_pooled$rotation, 3)
+
+# Scree plot
+fviz_eig(pca_pooled, addlabels = TRUE)
+
+# Cumulative proportion of variance explained
+cumsum(pca_pooled$sdev^2 / sum(pca_pooled$sdev^2))
+
+# Visualize variable contributions
+fviz_pca_var(pca_pooled, col.var = "contrib")
+```
+
+## Principal component regression
+
+Retain the first three financial principal components, leaving the controls unchanged.
+
+```{r baseline-pcr}
+# Add principal components to the shared data frame
+d_pooled[paste0("PC", 1:8)] <- as.data.frame(pca_pooled$x)
+
+PooledPCR <- lm(
+  cbind(MD_EARN_WNE_P10, NONEMP_RATE, GRAD_DEBT_MDN) ~
+    InstitutionType +
+    PC1 + PC2 + PC3 +
+    ADM_RATE + PCTPELL + log(UGDS) +
+    FIRST_GEN + factor(REGION) + STEM + PCIP52,
+  data = d_pooled
+)
+
+summary(PooledPCR)
+```
+
+## PCR hypothesis testing
+
+The null hypothesis is that the excluded components PC4–PC8 add no explanatory information across the three outcomes.
+
+```{r baseline-pcr-hypothesis}
+PooledPCR_full <- lm(
+  cbind(MD_EARN_WNE_P10, NONEMP_RATE, GRAD_DEBT_MDN) ~
+    InstitutionType +
+    PC1 + PC2 + PC3 + PC4 + PC5 + PC6 + PC7 + PC8 +
+    ADM_RATE + PCTPELL + log(UGDS) +
+    FIRST_GEN + factor(REGION) + STEM + PCIP52,
+  data = d_pooled
+)
+
+anova(PooledPCR, PooledPCR_full, test = "Pillai")
+```
+
+## MMR versus PCR in-sample comparison
+
+```{r baseline-pcr-comparison}
+data.frame(
+  Outcome = colnames(model.response(model.frame(PooledMMR))),
+
+  Original_R2 = sapply(summary(PooledMMR),
+                       function(x) x$r.squared),
+
+  PCR_R2 = sapply(summary(PooledPCR),
+                  function(x) x$r.squared),
+
+  Original_Adj_R2 = sapply(summary(PooledMMR),
+                           function(x) x$adj.r.squared),
+
+  PCR_Adj_R2 = sapply(summary(PooledPCR),
+                      function(x) x$adj.r.squared),
+
+  Original_RMSE = sqrt(colMeans(residuals(PooledMMR)^2)),
+
+  PCR_RMSE = sqrt(colMeans(residuals(PooledPCR)^2))
+)
+Anova(PooledPCR, type = 2, test.statistic = "Pillai")
+```
+
+## PCR five-fold cross-validation
+
+Re-estimate PCA on each training fold only, and project held-out observations onto the training loadings. The folds are identical to the original MMR and to the other pooled model.
+
+```{r baseline-pcr-cv}
+# Store out-of-sample PCR predictions
+oof_pooled_pcr <- matrix(
+  NA, nrow = nrow(d_pooled), ncol = 3,
+  dimnames = list(NULL, outcomes)
+)
+
+financial <- c(
+  "COSTT4_A", "PCTFLOAN", "INEXPFTE", "TUITFTE", "AVGFACSAL",
+  "PARENT_PLUS_MID", "NETPRICE_GAP", "LOG_ENDOW_PER_UG"
+)
+
+# Cross-validation
+for (i in 1:k) {
+
+  train <- d_pooled[folds != i, ]
+  test <- d_pooled[folds == i, ]
+
+  # PCA using training data only
+  pca_cv <- prcomp(train[financial],
+                   center = TRUE, scale. = TRUE)
+
+  # Training principal components
+  train[c("PC1", "PC2", "PC3")] <-
+    as.data.frame(pca_cv$x[, 1:3])
+
+  # Transform testing data using training PCA
+  test[c("PC1", "PC2", "PC3")] <-
+    as.data.frame(predict(pca_cv, test[financial])[, 1:3])
+
+  # Fit PCR
+  cv_pcr <- lm(formula(PooledPCR), data = train)
+
+  # Out-of-sample predictions
+  oof_pooled_pcr[folds == i, ] <-
+    predict(cv_pcr, newdata = test)
+}
+
+# Actual outcomes
+actuals <- as.matrix(d_pooled[, outcomes])
+
+# PCR cross-validation metrics
+pooled_pcr_cv_metrics <- data.frame(
+  Outcome = outcomes,
+  CV_RMSE = sqrt(colMeans((actuals - oof_pooled_pcr)^2)),
+  CV_R2 = 1 - colSums((actuals - oof_pooled_pcr)^2) /
+    colSums(scale(actuals, center = TRUE, scale = FALSE)^2)
+)
+
+pooled_pcr_cv_metrics
+
+# Compare original regression and PCR
+pooled_pcr_comparison <- data.frame(
+  Outcome = outcomes,
+  MMR_CV_RMSE = pooled_cv_metrics$CV_RMSE,
+  PCR_CV_RMSE = pooled_pcr_cv_metrics$CV_RMSE,
+  MMR_CV_R2 = pooled_cv_metrics$CV_R2,
+  PCR_CV_R2 = pooled_pcr_cv_metrics$CV_R2
+)
+
+# Percentage improvement in RMSE
+pooled_pcr_comparison$RMSE_Improvement <- 
+  100 * (1 - pooled_pcr_comparison$PCR_CV_RMSE /
+    pooled_pcr_comparison$MMR_CV_RMSE)
+
+# Improvement in R-squared
+pooled_pcr_comparison$R2_Improvement <-
+  pooled_pcr_comparison$PCR_CV_R2 -
+  pooled_pcr_comparison$MMR_CV_R2
+
+pooled_pcr_comparison
+```
+
+## PCR pairs bootstrapping
+
+The full-sample PCA loadings are held fixed in the bootstrap; uncertainty in the PCA estimation itself is not included.
+
+```{r baseline-pcr-bootstrap}
+set.seed(632)
+
+B <- 5000
+
+# Pooled PCR regression matrices (PCA loadings held fixed)
+X <- model.matrix(PooledPCR)
+Y <- model.response(model.frame(PooledPCR))
+
+n <- nrow(X)
+
+# Bootstrap regression coefficients
+boot_pooled_pcr <- replicate(B, {
+  idx <- sample(1:n, n, replace = TRUE)
+  lm.fit(X[idx, ], Y[idx, ])$coefficients
+})
+
+dimnames(boot_pooled_pcr) <- list(colnames(X), colnames(Y), NULL)
+
+# Bootstrap mean and standard errors
+pooled_pcr_boot_mean <- apply(boot_pooled_pcr, c(1, 2),
+                       mean, na.rm = TRUE)
+
+pooled_pcr_boot_se <- apply(boot_pooled_pcr, c(1, 2),
+                     sd, na.rm = TRUE)
+
+# 95% bootstrap confidence intervals
+pooled_pcr_boot_lower <- apply(boot_pooled_pcr, c(1, 2),
+                        quantile, probs = 0.025, na.rm = TRUE)
+
+pooled_pcr_boot_upper <- apply(boot_pooled_pcr, c(1, 2),
+                        quantile, probs = 0.975, na.rm = TRUE)
+
+# Original PCR standard errors
+pooled_pcr_ols_se <- sapply(summary(PooledPCR), function(x) {
+  se <- coef(x)[, 2]
+  se[match(colnames(X), names(se))]
+})
+
+rownames(pooled_pcr_ols_se) <- colnames(X)
+colnames(pooled_pcr_ols_se) <- colnames(Y)
+
+# Compare original PCR and bootstrap results
+for (y in colnames(Y)) {
+  print(y)
+
+  comparison <- cbind(
+    PCR = coef(PooledPCR)[, y],
+    Bootstrap_Mean = pooled_pcr_boot_mean[, y],
+    Original_SE = pooled_pcr_ols_se[, y],
+    Bootstrap_SE = pooled_pcr_boot_se[, y],
+    SE_Ratio = pooled_pcr_boot_se[, y] / pooled_pcr_ols_se[, y],
+    Lower_95 = pooled_pcr_boot_lower[, y],
+    Upper_95 = pooled_pcr_boot_upper[, y]
+  )
+
+  print(round(comparison, 4))
+}
+
+# Check for unestimable bootstrap coefficients
+apply(is.na(boot_pooled_pcr), c(1, 2), sum)
+```
+
+## Huber robust PCR
+
+Huber regression is applied to each outcome separately, holding the original PCA loadings fixed.
+
+```{r baseline-pcr-robust}
+library(MASS)
+
+outcomes <- c("MD_EARN_WNE_P10", "NONEMP_RATE", "GRAD_DEBT_MDN")
+
+# Robust principal component regression
+PooledPCRRobust <- lapply(outcomes, function(y) {
+  rlm(
+    update(formula(PooledPCR), paste(y, "~ .")),
+    data = d_pooled,
+    psi = psi.huber,
+    k = 1.345,
+    maxit = 100
+  )
+})
+
+names(PooledPCRRobust) <- outcomes
+
+# Regression summaries
+lapply(PooledPCRRobust, summary)
+
+# Compare original PCR and robust PCR coefficients
+for (y in outcomes) {
+  print(y)
+
+  comparison <- cbind(
+    PCR = coef(PooledPCR)[, y],
+    Robust_PCR = coef(PooledPCRRobust[[y]]),
+    Difference = coef(PooledPCRRobust[[y]]) -
+      coef(PooledPCR)[, y]
+  )
+
+  print(round(comparison, 4))
+}
+
+# Number of downweighted observations
+sapply(PooledPCRRobust, function(x) sum(x$w < 1))
+
+# Percentage of downweighted observations
+sapply(PooledPCRRobust, function(x) mean(x$w < 1) * 100)
+
+# Average observation weight
+sapply(PooledPCRRobust, function(x) mean(x$w))
+
+# Check convergence
+sapply(PooledPCRRobust, function(x) x$converged)
+
+# Distribution of Huber weights
+par(mfrow = c(1, 3))
+
+for (y in outcomes) {
+  hist(PooledPCRRobust[[y]]$w,
+       main = y,
+       xlab = "Huber Weight",
+       col = "steelblue",
+       breaks = 20)
+}
+
+par(mfrow = c(1, 1))
+```
+
+# Part 2: Pooled regression with financial interactions
+
+Institution type has a separate intercept and the eight financial predictor slopes may differ between public and private institutions. Control slopes remain common.
+
+## Multivariate multiple regression
+
+```{r interaction-mmr}
+PooledInteraction <- lm(
+  cbind(MD_EARN_WNE_P10, NONEMP_RATE, GRAD_DEBT_MDN) ~
+    InstitutionType * (
+      COSTT4_A + PCTFLOAN + INEXPFTE + TUITFTE + AVGFACSAL +
+      PARENT_PLUS_MID + NETPRICE_GAP + LOG_ENDOW_PER_UG
+    ) +
+    ADM_RATE + PCTPELL + log(UGDS) +
+    FIRST_GEN + factor(REGION) + STEM + PCIP52,
+  data = d_pooled
+)
+
+summary(PooledInteraction)
+```
+
+### Joint hypothesis test: financial interactions
+
+The null hypothesis is that the eight financial slopes are identical across ownership types for all three outcomes (24 coefficient restrictions, assuming full rank).
+
+```{r interaction-mmr-hypothesis}
+anova(PooledMMR, PooledInteraction, test = "Pillai")
+car::Anova(PooledInteraction, type = 2, test.statistic = "Pillai")
+```
+
+## Five-fold cross-validation
+
+```{r interaction-mmr-cv}
+pooled_interaction_formula <- formula(PooledInteraction)
+
+# Store out-of-sample predictions
+oof_pooled_interaction <- matrix(NA, nrow = nrow(d_pooled), ncol = 3,
+                      dimnames = list(NULL, outcomes))
+
+# Cross-validation
+for (i in 1:k) {
+  train <- d_pooled[folds != i, ]
+  test <- d_pooled[folds == i, ]
+
+  cv_fit <- lm(pooled_interaction_formula, data = train)
+
+  oof_pooled_interaction[folds == i, ] <- predict(cv_fit, newdata = test)
+}
+
+# Actual outcomes
+actuals <- as.matrix(d_pooled[, outcomes])
+
+# Cross-validation results
+pooled_interaction_cv_metrics <- data.frame(
+  Outcome = outcomes,
+  CV_RMSE = sqrt(colMeans((actuals - oof_pooled_interaction)^2)),
+  CV_R2 = 1 - colSums((actuals - oof_pooled_interaction)^2) /
+    colSums(scale(actuals, center = TRUE, scale = FALSE)^2)
+)
+
+pooled_interaction_cv_metrics
+pooled_interaction_comparison <- data.frame(
+  Outcome = outcomes,
+  Original_RMSE = sqrt(colMeans(residuals(PooledInteraction)^2)),
+  CV_RMSE = pooled_interaction_cv_metrics$CV_RMSE,
+  Original_R2 = sapply(summary(PooledInteraction),
+                       function(x) x$r.squared),
+  CV_R2 = pooled_interaction_cv_metrics$CV_R2
+)
+
+pooled_interaction_comparison$R2_Decrease <-
+  pooled_interaction_comparison$Original_R2 - pooled_interaction_comparison$CV_R2
+
+pooled_interaction_comparison
+table(d_pooled$REGION)
+
+pooled_interaction_comparison$RMSE_Increase <-
+  pooled_interaction_comparison$CV_RMSE - pooled_interaction_comparison$Original_RMSE
+pooled_interaction_comparison
+
+barplot(
+  t(as.matrix(pooled_interaction_comparison[, c("Original_R2", "CV_R2")])),
+  beside = TRUE,
+  names.arg = c("Earnings", "Nonemployment", "Debt"),
+  col = c("steelblue", "orange"),
+  ylim = range(0, 1, pooled_interaction_comparison$CV_R2),
+  ylab = "R-squared",
+  main = "In-Sample vs. Cross-Validation Performance"
+)
+legend("topright", legend = c("In-sample", "Cross-validation"),
+       fill = c("steelblue", "orange"))
+```
+
+## MMR pairs bootstrapping
+
+```{r interaction-mmr-bootstrap}
+set.seed(632)
+
+B <- 5000
+
+# Original pooled institution regression matrices
+X <- model.matrix(PooledInteraction)
+Y <- model.response(model.frame(PooledInteraction))
+
+n <- nrow(X)
+
+# Bootstrap regression coefficients
+boot_pooled_interaction <- replicate(B, {
+  idx <- sample(1:n, n, replace = TRUE)
+  lm.fit(X[idx, ], Y[idx, ])$coefficients
+})
+
+dimnames(boot_pooled_interaction) <- list(colnames(X), colnames(Y), NULL)
+
+# Bootstrap mean and standard errors
+pooled_interaction_boot_mean <- apply(boot_pooled_interaction, c(1, 2), mean,
+                           na.rm = TRUE)
+
+pooled_interaction_boot_se <- apply(boot_pooled_interaction, c(1, 2), sd,
+                         na.rm = TRUE)
+
+# 95% bootstrap confidence intervals
+pooled_interaction_boot_lower <- apply(boot_pooled_interaction, c(1, 2),
+                            quantile, probs = 0.025,
+                            na.rm = TRUE)
+
+pooled_interaction_boot_upper <- apply(boot_pooled_interaction, c(1, 2),
+                            quantile, probs = 0.975,
+                            na.rm = TRUE)
+
+# Original OLS standard errors
+pooled_interaction_ols_se <- sapply(summary(PooledInteraction), function(x) {
+  se <- coef(x)[, 2]
+  se[match(colnames(X), names(se))]
+})
+
+rownames(pooled_interaction_ols_se) <- colnames(X)
+colnames(pooled_interaction_ols_se) <- colnames(Y)
+
+# Compare original and bootstrap results
+for (y in colnames(Y)) {
+  print(y)
+
+  comparison <- cbind(
+    OLS = coef(PooledInteraction)[, y],
+    Bootstrap_Mean = pooled_interaction_boot_mean[, y],
+    OLS_SE = pooled_interaction_ols_se[, y],
+    Bootstrap_SE = pooled_interaction_boot_se[, y],
+    SE_Ratio = pooled_interaction_boot_se[, y] / pooled_interaction_ols_se[, y],
+    Lower_95 = pooled_interaction_boot_lower[, y],
+    Upper_95 = pooled_interaction_boot_upper[, y]
+  )
+
+  print(round(comparison, 4))
+}
+
+# Check for unestimable bootstrap coefficients
+apply(is.na(boot_pooled_interaction), c(1, 2), sum)
+```
+
+## Huber robust regression
+
+Three separate Huber regressions are fitted using the same observations and predictors as the MMR.
+
+```{r interaction-mmr-robust}
+library(MASS)
+
+outcomes <- c("MD_EARN_WNE_P10", "NONEMP_RATE", "GRAD_DEBT_MDN")
+
+# Huber robust regression
+PooledInteractionRobust <- lapply(outcomes, function(y) {
+  rlm(
+    update(formula(PooledInteraction), paste(y, "~ .")),
+    data = d_pooled,
+    psi = psi.huber,
+    k = 1.345,
+    maxit = 100
+  )
+})
+
+names(PooledInteractionRobust) <- outcomes
+
+# Regression summaries
+lapply(PooledInteractionRobust, summary)
+
+# Compare OLS and Huber coefficients
+for (y in outcomes) {
+  print(y)
+
+  comparison <- cbind(
+    OLS = coef(PooledInteraction)[, y],
+    Huber = coef(PooledInteractionRobust[[y]]),
+    Difference = coef(PooledInteractionRobust[[y]]) -
+      coef(PooledInteraction)[, y]
+  )
+
+  print(round(comparison, 4))
+}
+
+# Number of downweighted observations
+sapply(PooledInteractionRobust, function(x) sum(x$w < 1))
+
+# Average observation weight
+
+sapply(PooledInteractionRobust, function(x) mean(x$w))
+
+# Distribution of Huber weights
+par(mfrow = c(1, 3))
+
+for (y in outcomes) {
+  hist(PooledInteractionRobust[[y]]$w,
+       main = y,
+       xlab = "Huber Weight",
+       col = "steelblue",
+       breaks = 20)
+}
+
+par(mfrow = c(1, 1))
+```
+
+## Principal component analysis
+
+Both pooled models use the same standardized financial variables and the same full-sample PCA loadings. The interaction analysis therefore reuses the PCA from Part 1.
+
+```{r interaction-pca}
+summary(pca_pooled)
+round(pca_pooled$rotation, 3)
+fviz_eig(pca_pooled, addlabels = TRUE)
+cumsum(pca_pooled$sdev^2 / sum(pca_pooled$sdev^2))
+fviz_pca_var(pca_pooled, col.var = "contrib")
+```
+
+## Principal component regression
+
+Retain the first three financial principal components, leaving the controls unchanged.
+
+```{r interaction-pcr}
+PooledInteractionPCR <- lm(
+  cbind(MD_EARN_WNE_P10, NONEMP_RATE, GRAD_DEBT_MDN) ~
+    InstitutionType * (
+      PC1 + PC2 + PC3
+    ) +
+    ADM_RATE + PCTPELL + log(UGDS) +
+    FIRST_GEN + factor(REGION) + STEM + PCIP52,
+  data = d_pooled
+)
+
+summary(PooledInteractionPCR)
+```
+
+## PCR hypothesis testing
+
+The null hypothesis is that the excluded components PC4–PC8 add no explanatory information across the three outcomes. Their institution-type interactions are also tested jointly.
+
+```{r interaction-pcr-hypothesis}
+PooledInteractionPCR_full <- lm(
+  cbind(MD_EARN_WNE_P10, NONEMP_RATE, GRAD_DEBT_MDN) ~
+    InstitutionType * (
+      PC1 + PC2 + PC3 + PC4 + PC5 + PC6 + PC7 + PC8
+    ) +
+    ADM_RATE + PCTPELL + log(UGDS) +
+    FIRST_GEN + factor(REGION) + STEM + PCIP52,
+  data = d_pooled
+)
+
+anova(PooledInteractionPCR, PooledInteractionPCR_full, test = "Pillai")
+
+# Test differences in retained component slopes by institution type
+anova(PooledPCR, PooledInteractionPCR, test = "Pillai")
+```
+
+## MMR versus PCR in-sample comparison
+
+```{r interaction-pcr-comparison}
+data.frame(
+  Outcome = colnames(model.response(model.frame(PooledInteraction))),
+
+  Original_R2 = sapply(summary(PooledInteraction),
+                       function(x) x$r.squared),
+
+  PCR_R2 = sapply(summary(PooledInteractionPCR),
+                  function(x) x$r.squared),
+
+  Original_Adj_R2 = sapply(summary(PooledInteraction),
+                           function(x) x$adj.r.squared),
+
+  PCR_Adj_R2 = sapply(summary(PooledInteractionPCR),
+                      function(x) x$adj.r.squared),
+
+  Original_RMSE = sqrt(colMeans(residuals(PooledInteraction)^2)),
+
+  PCR_RMSE = sqrt(colMeans(residuals(PooledInteractionPCR)^2))
+)
+Anova(PooledInteractionPCR, type = 2, test.statistic = "Pillai")
+```
+
+## PCR five-fold cross-validation
+
+Re-estimate PCA on each training fold only, and project held-out observations onto the training loadings. The folds are identical to the original MMR and to the other pooled model.
+
+```{r interaction-pcr-cv}
+# Store out-of-sample PCR predictions
+oof_pooled_interaction_pcr <- matrix(
+  NA, nrow = nrow(d_pooled), ncol = 3,
+  dimnames = list(NULL, outcomes)
+)
+
+financial <- c(
+  "COSTT4_A", "PCTFLOAN", "INEXPFTE", "TUITFTE", "AVGFACSAL",
+  "PARENT_PLUS_MID", "NETPRICE_GAP", "LOG_ENDOW_PER_UG"
+)
+
+# Cross-validation
+for (i in 1:k) {
+
+  train <- d_pooled[folds != i, ]
+  test <- d_pooled[folds == i, ]
+
+  # PCA using training data only
+  pca_cv <- prcomp(train[financial],
+                   center = TRUE, scale. = TRUE)
+
+  # Training principal components
+  train[c("PC1", "PC2", "PC3")] <-
+    as.data.frame(pca_cv$x[, 1:3])
+
+  # Transform testing data using training PCA
+  test[c("PC1", "PC2", "PC3")] <-
+    as.data.frame(predict(pca_cv, test[financial])[, 1:3])
+
+  # Fit PCR
+  cv_pcr <- lm(formula(PooledInteractionPCR), data = train)
+
+  # Out-of-sample predictions
+  oof_pooled_interaction_pcr[folds == i, ] <-
+    predict(cv_pcr, newdata = test)
+}
+
+# Actual outcomes
+actuals <- as.matrix(d_pooled[, outcomes])
+
+# PCR cross-validation metrics
+pooled_interaction_pcr_cv_metrics <- data.frame(
+  Outcome = outcomes,
+  CV_RMSE = sqrt(colMeans((actuals - oof_pooled_interaction_pcr)^2)),
+  CV_R2 = 1 - colSums((actuals - oof_pooled_interaction_pcr)^2) /
+    colSums(scale(actuals, center = TRUE, scale = FALSE)^2)
+)
+
+pooled_interaction_pcr_cv_metrics
+
+# Compare original regression and PCR
+pooled_interaction_pcr_comparison <- data.frame(
+  Outcome = outcomes,
+  MMR_CV_RMSE = pooled_interaction_cv_metrics$CV_RMSE,
+  PCR_CV_RMSE = pooled_interaction_pcr_cv_metrics$CV_RMSE,
+  MMR_CV_R2 = pooled_interaction_cv_metrics$CV_R2,
+  PCR_CV_R2 = pooled_interaction_pcr_cv_metrics$CV_R2
+)
+
+# Percentage improvement in RMSE
+pooled_interaction_pcr_comparison$RMSE_Improvement <- 
+  100 * (1 - pooled_interaction_pcr_comparison$PCR_CV_RMSE /
+    pooled_interaction_pcr_comparison$MMR_CV_RMSE)
+
+# Improvement in R-squared
+pooled_interaction_pcr_comparison$R2_Improvement <-
+  pooled_interaction_pcr_comparison$PCR_CV_R2 -
+  pooled_interaction_pcr_comparison$MMR_CV_R2
+
+pooled_interaction_pcr_comparison
+```
+
+## PCR pairs bootstrapping
+
+The full-sample PCA loadings are held fixed in the bootstrap; uncertainty in the PCA estimation itself is not included.
+
+```{r interaction-pcr-bootstrap}
+set.seed(632)
+
+B <- 5000
+
+# Pooled PCR regression matrices (PCA loadings held fixed)
+X <- model.matrix(PooledInteractionPCR)
+Y <- model.response(model.frame(PooledInteractionPCR))
+
+n <- nrow(X)
+
+# Bootstrap regression coefficients
+boot_pooled_interaction_pcr <- replicate(B, {
+  idx <- sample(1:n, n, replace = TRUE)
+  lm.fit(X[idx, ], Y[idx, ])$coefficients
+})
+
+dimnames(boot_pooled_interaction_pcr) <- list(colnames(X), colnames(Y), NULL)
+
+# Bootstrap mean and standard errors
+interaction_pcr_boot_mean <- apply(boot_pooled_interaction_pcr, c(1, 2),
+                       mean, na.rm = TRUE)
+
+interaction_pcr_boot_se <- apply(boot_pooled_interaction_pcr, c(1, 2),
+                     sd, na.rm = TRUE)
+
+# 95% bootstrap confidence intervals
+interaction_pcr_boot_lower <- apply(boot_pooled_interaction_pcr, c(1, 2),
+                        quantile, probs = 0.025, na.rm = TRUE)
+
+interaction_pcr_boot_upper <- apply(boot_pooled_interaction_pcr, c(1, 2),
+                        quantile, probs = 0.975, na.rm = TRUE)
+
+# Original PCR standard errors
+interaction_pcr_ols_se <- sapply(summary(PooledInteractionPCR), function(x) {
+  se <- coef(x)[, 2]
+  se[match(colnames(X), names(se))]
+})
+
+rownames(interaction_pcr_ols_se) <- colnames(X)
+colnames(interaction_pcr_ols_se) <- colnames(Y)
+
+# Compare original PCR and bootstrap results
+for (y in colnames(Y)) {
+  print(y)
+
+  comparison <- cbind(
+    PCR = coef(PooledInteractionPCR)[, y],
+    Bootstrap_Mean = interaction_pcr_boot_mean[, y],
+    Original_SE = interaction_pcr_ols_se[, y],
+    Bootstrap_SE = interaction_pcr_boot_se[, y],
+    SE_Ratio = interaction_pcr_boot_se[, y] / interaction_pcr_ols_se[, y],
+    Lower_95 = interaction_pcr_boot_lower[, y],
+    Upper_95 = interaction_pcr_boot_upper[, y]
+  )
+
+  print(round(comparison, 4))
+}
+
+# Check for unestimable bootstrap coefficients
+apply(is.na(boot_pooled_interaction_pcr), c(1, 2), sum)
+```
+
+## Huber robust PCR
+
+Huber regression is applied to each outcome separately, holding the original PCA loadings fixed.
+
+```{r interaction-pcr-robust}
+library(MASS)
+
+outcomes <- c("MD_EARN_WNE_P10", "NONEMP_RATE", "GRAD_DEBT_MDN")
+
+# Robust principal component regression
+PooledInteractionPCRRobust <- lapply(outcomes, function(y) {
+  rlm(
+    update(formula(PooledInteractionPCR), paste(y, "~ .")),
+    data = d_pooled,
+    psi = psi.huber,
+    k = 1.345,
+    maxit = 100
+  )
+})
+
+names(PooledInteractionPCRRobust) <- outcomes
+
+# Regression summaries
+lapply(PooledInteractionPCRRobust, summary)
+
+# Compare original PCR and robust PCR coefficients
+for (y in outcomes) {
+  print(y)
+
+  comparison <- cbind(
+    PCR = coef(PooledInteractionPCR)[, y],
+    Robust_PCR = coef(PooledInteractionPCRRobust[[y]]),
+    Difference = coef(PooledInteractionPCRRobust[[y]]) -
+      coef(PooledInteractionPCR)[, y]
+  )
+
+  print(round(comparison, 4))
+}
+
+# Number of downweighted observations
+sapply(PooledInteractionPCRRobust, function(x) sum(x$w < 1))
+
+# Percentage of downweighted observations
+sapply(PooledInteractionPCRRobust, function(x) mean(x$w < 1) * 100)
+
+# Average observation weight
+sapply(PooledInteractionPCRRobust, function(x) mean(x$w))
+
+# Check convergence
+sapply(PooledInteractionPCRRobust, function(x) x$converged)
+
+# Distribution of Huber weights
+par(mfrow = c(1, 3))
+
+for (y in outcomes) {
+  hist(PooledInteractionPCRRobust[[y]]$w,
+       main = y,
+       xlab = "Huber Weight",
+       col = "steelblue",
+       breaks = 20)
+}
+
+par(mfrow = c(1, 1))
+```
+
+# Final comparison of pooled models
+
+```{r final-pooled-comparison}
+# All four models evaluated on identical observations and folds
+pooled_cv_comparison <- data.frame(
+  Outcome = outcomes,
+  MMR_RMSE = pooled_cv_metrics$CV_RMSE,
+  Interaction_MMR_RMSE = pooled_interaction_cv_metrics$CV_RMSE,
+  PCR_RMSE = pooled_pcr_cv_metrics$CV_RMSE,
+  Interaction_PCR_RMSE = pooled_interaction_pcr_cv_metrics$CV_RMSE,
+  MMR_R2 = pooled_cv_metrics$CV_R2,
+  Interaction_MMR_R2 = pooled_interaction_cv_metrics$CV_R2,
+  PCR_R2 = pooled_pcr_cv_metrics$CV_R2,
+  Interaction_PCR_R2 = pooled_interaction_pcr_cv_metrics$CV_R2
+)
+pooled_cv_comparison
+
+# Positive values indicate improvement from adding interaction terms
+data.frame(
+  Outcome = outcomes,
+  MMR_RMSE_Improvement = pooled_cv_metrics$CV_RMSE -
+    pooled_interaction_cv_metrics$CV_RMSE,
+  PCR_RMSE_Improvement = pooled_pcr_cv_metrics$CV_RMSE -
+    pooled_interaction_pcr_cv_metrics$CV_RMSE
+)
+```
+
+# Regional nonemployment diagnostics (retained regions only)
+
+```{r nonemployment-investigation, fig.width=10, fig.height=6}
+library(dplyr)
+library(ggplot2)
+
+# 1. Nonemployment rates by region
+
+RegionalSummary <- df %>%
+  group_by(REGION) %>%
+  summarise(
+    N = sum(!is.na(NONEMP_RATE)),
+    Mean = mean(NONEMP_RATE, na.rm = TRUE),
+    Median = median(NONEMP_RATE, na.rm = TRUE),
+    SD = sd(NONEMP_RATE, na.rm = TRUE),
+    Min = min(NONEMP_RATE, na.rm = TRUE),
+    Max = max(NONEMP_RATE, na.rm = TRUE)
+  )
+
+print(RegionalSummary)
+
+
+
+# 2. Compare alternative nonemployment measures
+
+Rates <- dfUncleaned %>%
+  filter(
+    CONTROL %in% c(1, 2),
+    ICLEVEL == 1,
+    REGION %in% 2:9,
+    UNITID %in% df$UNITID
+  ) %>%
+  mutate(
+    across(
+      c(COUNT_NWNE_3YR, COUNT_WNE_3YR,
+        COUNT_NWNE_P6, COUNT_WNE_P6,
+        COUNT_NWNE_P8, COUNT_WNE_P8,
+        COUNT_NWNE_P10, COUNT_WNE_P10),
+      ~ as.numeric(as.character(.))
+    ),
+    Rate_3 = COUNT_NWNE_3YR /
+      (COUNT_NWNE_3YR + COUNT_WNE_3YR),
+    Rate_6 = COUNT_NWNE_P6 /
+      (COUNT_NWNE_P6 + COUNT_WNE_P6),
+    Rate_8 = COUNT_NWNE_P8 /
+      (COUNT_NWNE_P8 + COUNT_WNE_P8),
+    Rate_10 = COUNT_NWNE_P10 /
+      (COUNT_NWNE_P10 + COUNT_WNE_P10)
+  ) %>%
+  filter(
+    if_all(c(Rate_3, Rate_6, Rate_8, Rate_10), is.finite)
+  )
+
+
+# 3. Compare alternative measures across regions
+
+Rates %>%
+  group_by(REGION) %>%
+  summarise(
+    N = n(),
+    Mean_3 = mean(Rate_3),
+    Mean_6 = mean(Rate_6),
+    Mean_8 = mean(Rate_8),
+    Mean_10 = mean(Rate_10)
+  )
+
+
+
+# 4. Boxplot of nonemployment by region
+
+ggplot(df, aes(x = factor(REGION), y = NONEMP_RATE)) +
+  geom_boxplot(fill = "steelblue", alpha = 0.7) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(
+    title = "Ten-Year Nonemployment Rate by Region (Excluding New England)",
+    x = "Geographic Region",
+    y = "Nonemployment Rate"
+  ) +
+  theme_minimal()
+
+
+
+# 5. Compare alternative nonemployment measures visually
+
+RatesLong <- Rates %>%
+  tidyr::pivot_longer(
+    cols = c(Rate_3, Rate_6, Rate_8, Rate_10),
+    names_to = "Measure",
+    values_to = "Nonemployment"
+  )
+
+RatesLong$Measure <- factor(
+  RatesLong$Measure,
+  levels = c("Rate_3", "Rate_6", "Rate_8", "Rate_10")
+)
+
+ggplot(
+  RatesLong,
+  aes(
+    x = factor(REGION),
+    y = Nonemployment,
+    fill = Measure
+  )
+) +
+  geom_boxplot() +
+  scale_y_continuous(labels = scales::percent) +
+  labs(
+    title = "Comparison of Nonemployment Measures (Excluding New England)",
+    x = "Geographic Region",
+    y = "Nonemployment Rate",
+    fill = "Measure"
+  ) +
+  theme_minimal()
+
+
+```
+
+```{r regional-nonemployment, fig.width=10, fig.height=6}
+
+# Calculate mean nonemployment by region
+RegionalMeans <- aggregate(
+  NONEMP_RATE ~ REGION,
+  data = df,
+  FUN = mean,
+  na.rm = TRUE
+)
+
+# Assign region names
+RegionNames <- c(
+  "New England",
+  "Mid East",
+  "Great Lakes",
+  "Plains",
+  "Southeast",
+  "Southwest",
+  "Rocky Mountains",
+  "Far West",
+  "Outlying Areas"
+)
+
+RegionalMeans$Region <- RegionNames[
+  as.numeric(as.character(RegionalMeans$REGION))
+]
+
+# Convert rates to percentages
+RegionalMeans$Percent <- 100 * RegionalMeans$NONEMP_RATE
+
+print(RegionalMeans)
+
+# Create bar chart
+par(mar = c(5, 11, 4, 2))
+
+bp <- barplot(
+  RegionalMeans$Percent,
+  names.arg = RegionalMeans$Region,
+  horiz = TRUE,
+  las = 1,
+  col = "steelblue",
+  xlim = c(0, 100),
+  main = "Average Ten-Year Nonemployment Rate (Excluding New England)",
+  xlab = "Nonemployment Rate (%)"
+)
+
+text(
+  x = RegionalMeans$Percent + 2,
+  y = bp,
+  labels = paste0(round(RegionalMeans$Percent, 1), "%"),
+  pos = 4
+)
+
+```
